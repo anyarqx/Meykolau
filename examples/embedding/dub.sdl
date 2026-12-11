@@ -1,0 +1,4 @@
+name "embedding"
+dependency "meykolau" path="../.."
+stringImportPaths "."
+extraDependencyFiles "consumer.luau"

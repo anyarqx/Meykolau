@@ -1,0 +1,37 @@
+{
+    "luau": "d87dca357ec377579c12e68651356f7d08fbedfb",
+    "ldc": "1.43.0",
+    "dub": "1.43.0",
+    "lsp": "1.70.1",
+    "linux": {
+        "ldc": {
+            "url": "https://github.com/ldc-developers/ldc/releases/download/v1.43.0/ldc2-1.43.0-linux-x86_64.tar.xz",
+            "sha256": "35805db60f47fd1a162b2035da84d96beec37e6d1e7b1edf60498a90acfaedce",
+            "folder": "ldc2-1.43.0-linux-x86_64"
+        },
+        "dub": {
+            "url": "https://github.com/dlang/dub/releases/download/v1.43.0/dub-v1.43.0-linux-x86_64.tar.gz",
+            "sha256": "207fee57f7ff70aade0b758050ca62dd3810f61af14b0eec832efeb71435fb7b"
+        },
+        "lsp": {
+            "url": "https://github.com/JohnnyMorganz/luau-lsp/releases/download/1.70.1/luau-lsp-linux-x86_64.zip",
+            "sha256": "1a2ea1ae4f98f8946cefd970a4b54853e11ab4775e6932faa7f60cf920346567"
+        }
+    },
+    "windows": {
+        "ldc": {
+            "url": "https://github.com/ldc-developers/ldc/releases/download/v1.43.0/ldc2-1.43.0-windows-x64.7z",
+            "sha256": "60ae3d5e34287aa25433c7550520060a52f9f212e3d5ff6472a9067d8d17e47e",
+            "folder": "ldc2-1.43.0-windows-x64"
+        },
+        "dub": {
+            "url": "https://github.com/dlang/dub/releases/download/v1.43.0/dub-v1.43.0-windows-x86_64.zip",
+            "sha256": "c1504731e30bb884c5c5e7b9a9a802c5f128a2a49f14227c8d1caef9ddf4cd87"
+        },
+        "lsp": {
+            "url": "https://github.com/JohnnyMorganz/luau-lsp/releases/download/1.70.1/luau-lsp-win64.zip",
+            "sha256": "64225b9738102a30de6ee09fb28e5a3827edc402ecf2a6364af570312468159f"
+        }
+    },
+    "sha256": "31f3bc352fafe24e4b4c95ec3c9bdf13d71ccb963b83e61e2e0f21c368b9e498"
+}

@@ -1,0 +1,4 @@
+name "automation"
+dependency "meykolau" path="../.."
+stringImportPaths "."
+extraDependencyFiles "controller.luau" "main.luau"

@@ -1,0 +1,4 @@
+name "binary"
+dependency "meykolau" path="../.."
+stringImportPaths "."
+extraDependencyFiles "process.luau"

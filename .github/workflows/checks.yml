@@ -1,0 +1,37 @@
+name: Meykolau checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: Local projects/Meykolau
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: Local projects/Meykolau
+          persist-credentials: false
+      - name: Configure MSVC x64
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > "%RUNNER_TEMP%\meyko-vs.txt" || exit /b 1
+          set /p VSROOT=<"%RUNNER_TEMP%\meyko-vs.txt"
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          if /i not "%VSCMD_ARG_TGT_ARCH%"=="x64" exit /b 1
+          where cl || exit /b 1
+          powershell -NoProfile -Command "foreach ($key in 'INCLUDE','LIB','LIBPATH','PATH','VCToolsInstallDir','WindowsSdkDir','WindowsSDKVersion','VSCMD_ARG_TGT_ARCH') { Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Value ($key + '=' + [Environment]::GetEnvironmentVariable($key)) }"
+      - run: python tools/dev.py bootstrap
+      - run: python tools/dev.py verify
+      - if: runner.os == 'Linux'
+        run: python tools/dev.py sanitize

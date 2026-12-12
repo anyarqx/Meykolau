@@ -78,10 +78,44 @@ struct TableEntry
     }
 }
 
+/// Coalescing single-consumer event. A post before wait remains signalled.
+final class WakeSignal
+{
+    import core.sync.event : Event;
+    import core.time : Duration;
+
+    private Event event;
+    this()
+    {
+        event.initialize(false, false);
+        GC.setAttr(cast(void*) this, GC.BlkAttr.NO_MOVE);
+    }
+
+    package(meykolau) void notify() nothrow @nogc
+    {
+        event.setIfInitialized();
+    }
+
+    bool wait(Duration timeout)
+    {
+        require(timeout >= Duration.zero, Failure.argument, "Negative wake timeout");
+        return event.wait(timeout);
+    }
+}
+
 /// Independently owned, one-way cancellation request. Safe to signal from a worker.
 final class Cancellation
 {
-    private shared uint flag;
+    private shared uint flag, retired;
+    package(meykolau) WakeSignal wake;
+
+    package(meykolau) void detach() nothrow @nogc
+    {
+        import core.atomic : atomicStore;
+
+        atomicStore(retired, 1u);
+    }
+
     private Cancellation notification;
 
     this()
@@ -102,11 +136,15 @@ final class Cancellation
 
     void request() nothrow @nogc
     {
-        import core.atomic : atomicStore;
+        import core.atomic : atomicLoad, atomicExchange;
 
-        atomicStore(flag, 1u);
-        if (notification)
-            atomicStore(notification.flag, 1u);
+        if (atomicLoad(retired) || atomicExchange(&flag, 1u))
+            return;
+        auto target = notification ? notification : this;
+        if (notification && atomicExchange(&target.flag, 1u))
+            return;
+        if (target.wake && !atomicLoad(target.retired))
+            target.wake.notify();
     }
 
     bool requested() nothrow @nogc
@@ -411,9 +449,20 @@ final class VM
         require(owner is NativeThread.getThis(), Failure.invalidReference, "Wrong VM thread");
     }
 
+    package(meykolau) bool cleaning, deciding, decisionViolation, predicate;
+
+    package(meykolau) void effect()
+    {
+        if (!deciding)
+            return;
+        decisionViolation = true;
+        throw new LuauException(Failure.permission, "Mutation unavailable during decision");
+    }
+
     private void check()
     {
         threadCheck();
+        require(!cleaning, Failure.invalidReference, "VM unavailable during cleanup");
         require(state !is null, Failure.invalidReference, "Closed VM");
         int id;
         size_t serial;
@@ -469,6 +518,7 @@ final class VM
         require(!active, Failure.configuration, "Cannot close active VM");
         require(!runtimeOwned, Failure.configuration, "Runtime owns this VM");
         phase_ = Phase.closing;
+        token.detach();
         mx_close(state);
         GC.removeRoot(cast(void*) token);
         state = null;
@@ -596,15 +646,16 @@ final class VM
         return new ReferenceScope(this);
     }
 
-    void registerDelegate(D)(string name, D handler) if (isDelegate!D)
+    void registerDelegate(D)(string name, D handler, bool query = false)
+            if (isDelegate!D)
     {
         config(name);
-        require(handler !is null, Failure.argument, "Empty delegate");
-        auto f = bind(handler);
+        auto f = bind(handler, query);
         scope (exit)
             f.release();
         Declaration d;
         d.name = name;
+        d.query = query;
         d.type = apiType!(ReturnType!D)();
         d.kind = MemberKind.function_;
         static foreach (i, T; Parameters!D)
@@ -658,7 +709,7 @@ final class VM
     package(meykolau) void requireIdle()
     {
         threadCheck();
-        require(!active, Failure.configuration, "Native call in progress");
+        require(!active && !cleaning, Failure.configuration, "Native call in progress");
     }
 
     package(meykolau) void shutdown()
@@ -692,11 +743,13 @@ final class VM
         putGlobal(name, value);
     }
 
-    package(meykolau) Function bind(D)(D dg) if (isDelegate!D)
+    Function bind(D)(D dg, bool query = false) if (isDelegate!D)
     {
         check();
+        require(dg !is null, Failure.argument, "Expected callable delegate");
         auto cb = new TypedCallback!(D, void, "", D)(this);
         cb.handler = dg;
+        cb.query = query;
         return makeClosure(cb);
     }
 
@@ -1402,7 +1455,7 @@ final class VM
         marshal!false(value);
     }
 
-    private void marshal(bool frozen, T)(T value)
+    private void marshal(bool frozen, bool record = false, T)(T value)
     {
         enterConversion();
         scope (exit)
@@ -1414,7 +1467,7 @@ final class VM
                 static if (is(typeof(v) == typeof(null)))
                     lua_pushnil(state);
                 else
-                    marshal!frozen(v);
+                    marshal!(frozen, record)(v);
             });
         else static if (is(T == enum))
         {
@@ -1423,7 +1476,7 @@ final class VM
             foreach (i, member; EnumMembers!T)
                 if (value == member)
                 {
-                    marshal!frozen(__traits(allMembers, T)[i]);
+                    marshal!(frozen, record)(__traits(allMembers, T)[i]);
                     return;
                 }
             throw new LuauException(Failure.argument, "Unknown enum value");
@@ -1456,7 +1509,6 @@ final class VM
         }
         else static if (isDelegate!T)
         {
-            require(value !is null, Failure.argument, "Expected callable delegate");
             auto fn = bind(value);
             scope (exit)
                 fn.release();
@@ -1476,7 +1528,7 @@ final class VM
             alias Adapter = getUDAs!(T, ScriptCodec)[0].codec;
             static assert(codecWire!(Adapter.Wire), "Codec wire must contain only copied data");
             Adapter.Wire wire = Adapter.encode(value);
-            marshal!frozen(wire);
+            marshal!(frozen, record)(wire);
         }
         else static if (hasUDA!(T, ScriptValue))
         {
@@ -1507,7 +1559,34 @@ final class VM
             if (value.isNull)
                 lua_pushnil(state);
             else
-                marshal!frozen(value.get);
+                marshal!(frozen, record)(value.get);
+        }
+        else static if (hasUDA!(T, ScriptRecord))
+        {
+            auto base = lua_gettop(state);
+            scope (failure)
+                lua_settop(state, base);
+            charge(T.sizeof);
+            Operation create;
+            create.code = OpCode.newTable;
+            run(create);
+            static foreach (i, name; FieldNameTuple!T)
+            {
+                {
+                    reserve();
+                    lua_pushvalue(state, base + 1);
+                    marshal!(frozen, true)(name);
+                    marshal!(frozen, true)(value.tupleof[i]);
+                    Operation set;
+                    set.code = OpCode.rawSet;
+                    run(set, 3);
+                }
+            }
+            reserve();
+            lua_pushvalue(state, base + 1);
+            Operation seal;
+            seal.code = OpCode.freeze;
+            run(seal, 1);
         }
         else static if (isArray!T || isAssociativeArray!T)
         {
@@ -1515,7 +1594,7 @@ final class VM
                 alias E = ValueType!T;
             else
                 alias E = typeof(value[0]);
-            static assert(!is(E == Nullable!U, U) && !is(E == Value),
+            static assert((record || !is(E == Nullable!U, U)) && !is(E == Value),
                     "Nil-bearing values cannot be by-copy table entries");
             static if (isAssociativeArray!T)
                 enum stride = KeyType!T.sizeof + E.sizeof;
@@ -1539,16 +1618,16 @@ final class VM
                     alias K = KeyType!T;
                     static assert(is(K == string) || is(K == bool)
                             || isIntegral!K || is(K == enum), "Unsupported map key");
-                    marshal!frozen(key);
+                    marshal!(frozen, record)(key);
                 }
                 else
-                    marshal!frozen(key + 1);
-                marshal!frozen(item);
+                    marshal!(frozen, record)(key + 1);
+                marshal!(frozen, record)(item);
                 Operation set;
                 set.code = OpCode.rawSet;
                 run(set, 3);
             }
-            static if (frozen)
+            static if (frozen || record)
             {
                 reserve();
                 lua_pushvalue(state, base + 1);
@@ -1680,7 +1759,7 @@ final class VM
                 value = read!U(index);
             return value;
         }
-        else static if (isArray!T || isAssociativeArray!T)
+        else static if (isArray!T || isAssociativeArray!T || hasUDA!(T, ScriptRecord))
         {
             require(tag == 6, Failure.argument, "Expected table");
             auto base = lua_gettop(state);
@@ -1697,26 +1776,35 @@ final class VM
                 conversion.ancestor = ancestor.previous;
             scope (exit)
                 lua_settop(state, base);
-            static if (isAssociativeArray!T)
-                alias E = ValueType!T;
-            else
-                alias E = typeof(T.init[0]);
-            static assert(!is(E == Nullable!U, U) && !is(E == Value),
-                    "Nil-bearing values cannot be by-copy table entries");
-            static if (isAssociativeArray!T)
+            static if (hasUDA!(T, ScriptRecord))
+            {
                 T result;
+                bool[Fields!T.length] present;
+                charge(T.sizeof);
+            }
             else
             {
-                auto n = lua_objlen(state, absolute);
-                require(n <= conversion.elements
-                        && n <= conversion.bytes / E.sizeof, Failure.limit, "Array limit");
-                static if (isStaticArray!T)
-                    require(n == T.length, Failure.argument, "Array length mismatch");
-                static if (isStaticArray!T)
+                static if (isAssociativeArray!T)
+                    alias E = ValueType!T;
+                else
+                    alias E = typeof(T.init[0]);
+                static assert(!is(E == Nullable!U, U) && !is(E == Value),
+                        "Nil-bearing values cannot be by-copy table entries");
+                static if (isAssociativeArray!T)
                     T result;
                 else
-                    auto result = new E[n];
-                conversion.bytes -= n * E.sizeof;
+                {
+                    auto n = lua_objlen(state, absolute);
+                    require(n <= conversion.elements
+                            && n <= conversion.bytes / E.sizeof, Failure.limit, "Array limit");
+                    static if (isStaticArray!T)
+                        require(n == T.length, Failure.argument, "Array length mismatch");
+                    static if (isStaticArray!T)
+                        T result;
+                    else
+                        auto result = new E[n];
+                    conversion.bytes -= n * E.sizeof;
+                }
             }
             scope (failure)
                 releaseConverted(result);
@@ -1733,7 +1821,19 @@ final class VM
                 run(next, 2);
                 if (lua_gettop(state) == base)
                     break;
-                static if (isAssociativeArray!T)
+                static if (hasUDA!(T, ScriptRecord))
+                {
+                    auto key = read!string(-2);
+                    bool matched;
+                    static foreach (i, name; FieldNameTuple!T)
+                        if (key == name)
+                            {
+                            result.tupleof[i] = read!(Fields!T[i])(-1);
+                            present[i] = matched = true;
+                        }
+                    require(matched, Failure.argument, "Unknown record field");
+                }
+                else static if (isAssociativeArray!T)
                 {
                     alias K = KeyType!T;
                     static assert(is(K == string) || is(K == bool)
@@ -1753,7 +1853,13 @@ final class VM
                 seen++;
                 lua_settop(state, base + 1);
             }
-            static if (!isAssociativeArray!T)
+            static if (hasUDA!(T, ScriptRecord))
+            {
+                static foreach (i, name; FieldNameTuple!T)
+                    static if (!isInstanceOf!(Nullable, Fields!T[i]))
+                        require(present[i], Failure.argument, "Missing record field " ~ name);
+            }
+            else static if (!isAssociativeArray!T)
                 require(seen == result.length, Failure.argument, "Sparse array");
             return result;
         }
@@ -1780,6 +1886,12 @@ private template ownsReferences(T)
 {
     static if (is(T == Ref!k, int k) || is(T == Value))
         enum ownsReferences = true;
+    else static if (hasUDA!(T, ScriptRecord))
+    {
+        import std.meta : anySatisfy;
+
+        enum ownsReferences = anySatisfy!(.ownsReferences, Fields!T);
+    }
     else static if (isTuple!T)
     {
         import std.meta : anySatisfy;
@@ -1814,7 +1926,12 @@ private void visitControls(T)(ref T value, scope void delegate(Control) visit)
     else static if ((!isSomeString!T && isArray!T) || isAssociativeArray!T)
         foreach (ref item; value)
             visitControls(item, visit);
-    else static if (isTuple!T)
+    else static if (hasUDA!(T, ScriptRecord))
+                {
+                foreach (ref item; value.tupleof)
+                    visitControls(item, visit);
+            }
+            else static if (isTuple!T)
                 foreach (ref item; value.expand)
                     visitControls(item, visit);
 }
@@ -1829,6 +1946,11 @@ private void releaseConverted(T)(ref T value)
     {
         if (!value.isNull)
             releaseConverted(value.get);
+    }
+    else static if (hasUDA!(T, ScriptRecord))
+    {
+        foreach (ref item; value.tupleof)
+            releaseConverted(item);
     }
     else static if (isTuple!T)
     {
@@ -2427,6 +2549,7 @@ private final class PrintCallback : Callback
         import std.conv : to;
         import std.utf : validate;
 
+        owner.effect();
         auto now = MonoTime.currTime;
         if ((now - start).total!"seconds" >= 1)
         {
@@ -2501,6 +2624,8 @@ private final class ManualCallback : Callback
     void delegate(CallContext) receiver;
     override int invoke()
     {
+        if (!contract.query)
+            owner.effect();
         require(owner.allowed(contract.capability), Failure.permission, "Missing capability");
         auto frame = new CallContext(owner);
         owner.frame = frame;
@@ -2598,6 +2723,8 @@ private final class Accessor(T, bool writing) : Callback
 
     override int invoke()
     {
+        static if (writing)
+            owner.effect();
         auto self = owner.read!T(1);
         require(lua_type(owner.state, 2) == 5, Failure.argument, "Expected member name");
         size_t bytes;
@@ -2623,6 +2750,8 @@ private final class Accessor(T, bool writing) : Callback
                         static if (!writing && (!isSomeFunction!m
                                 || (functionAttributes!m & FunctionAttribute.property)))
                         {
+                            static if (isSomeFunction!m && !hasUDA!(m, Query))
+                                owner.effect();
                             return owner.publish(__traits(getMember, self, name));
                         }
                         else static if (writing && !hasUDA!(T, ScriptValue) && isSomeFunction!m
@@ -2676,6 +2805,8 @@ private final class Accessor(T, bool writing) : Callback
                             owner.push(member.method);
                             return 1;
                         }
+                    if (!member.binding.declaration.query)
+                        owner.effect();
                     auto handler = writing ? member.binding.write : member.binding.invoke;
                     require(handler !is null, Failure.argument, "Read-only member");
                     auto frame = new CallContext(owner);
@@ -2802,7 +2933,10 @@ private final class TypedCallback(alias fn, Receiver = void,
         string memberName = "", D = void, Construct = void) : Callback
 {
     static if (!is(D == void))
+    {
         D handler;
+        bool query;
+    }
     this(VM vm)
     {
         owner = vm;
@@ -2810,6 +2944,13 @@ private final class TypedCallback(alias fn, Receiver = void,
 
     override int invoke()
     {
+        static if (!is(D == void))
+        {
+            if (!query)
+                owner.effect();
+        }
+        else static if (!hasUDA!(fn, Query))
+            owner.effect();
         alias P = Parameters!fn;
         alias Defaults = ParameterDefaults!fn;
         static assert(variadicFunctionStyle!fn == Variadic.no, "Variadic binding needs an adapter");
@@ -2973,9 +3114,7 @@ private extern (C) int dispatchCallback(void* token, State* state, char* message
 }
 
 // DUB source dependencies inherit the consumer's -unittest switch.
-version (MeykolauTests):
-
-version (unittest)
+version (MeykolauTests)  : version (unittest)
 {
     private __gshared VM fixture;
     private __gshared int exits;
@@ -3094,13 +3233,13 @@ unittest
     auto map = vm.execute!(int[string])("return {a=3,b=4}", "map");
     enforce(map["b"] == 4);
     foreach (source; [
-            "return {[1]=1,[3]=3}", "return {1,2,b=3}", "return {1,'1'}"
-        ])
+        "return {[1]=1,[3]=3}", "return {1,2,b=3}", "return {1,'1'}"
+    ])
         assertThrown!LuauException(vm.execute!(int[])(source, "shape"));
     foreach (source; [
-            "return 0/0", "return math.huge", "return 1.1", "return 2^53",
-            "return '42'"
-        ])
+        "return 0/0", "return math.huge", "return 1.1", "return 2^53",
+        "return '42'"
+    ])
         assertThrown!LuauException(vm.execute!long(source, "integer"));
     auto pack = vm.execute!(Returns!(int, Nullable!string, int))("return 2,nil,3", "pack");
     enforce(pack[0] == 2 && pack[1].isNull && pack[2] == 3);
@@ -3901,10 +4040,10 @@ version (unittest)
         scope (exit)
             lua_settop(vm.state, 0);
         foreach (probe; [
-                delegate{ vm.read!DerivedMeter(-1); }, delegate{
-                    vm.read!Value(-1);
-                }
-            ])
+            delegate{ vm.read!DerivedMeter(-1); }, delegate{
+                vm.read!Value(-1);
+            }
+        ])
         {
             try
             {
@@ -4442,4 +4581,63 @@ unittest
         }
     }
     enforce(done, "Weak table allocation sweep exceeded fixture bound");
+}
+
+@ScriptRecord private struct SampleInput
+{
+    string text;
+    Nullable!int scale;
+    Nullable!uint limit;
+    int[][string] batches;
+    ByteString bytes;
+}
+
+@ScriptRecord private struct HeldInput
+{
+    Buffer buffer;
+    SampleInput sample;
+}
+
+unittest
+{
+    import std.exception : enforce, assertThrown;
+
+    auto vm = new VM;
+    scope (exit)
+        vm.close();
+    void delegate() empty;
+    assertThrown!LuauException(vm.bind(empty));
+    vm.registerDelegate("sample", delegate(SampleInput v) { return v; });
+    Buffer saved;
+    vm.registerDelegate("hold", (HeldInput v) {
+        saved = v.buffer;
+        return transfer(HeldInput(v.buffer.retain(), v.sample));
+    });
+    vm.execute(q{
+        local s = {text="ok", batches={t={1,2}}, bytes=string.char(255)}
+        local result = sample(s)
+        assert(table.isfrozen(result) and table.isfrozen(result.batches) and table.isfrozen(result.batches.t))
+        assert(result.scale==nil and result.bytes==s.bytes and result.batches.t[2]==2)
+        s.scale=4
+        assert(sample(s).scale==4)
+        local b = buffer.create(4)
+        assert(hold({buffer=b, sample=s}).buffer==b)
+        for _,bad in {1.2, 1/0, 2^54, false} do
+            s.scale=bad
+            assert(not pcall(sample,s))
+        end
+        s.scale=nil
+        s.extra=true
+        assert(not pcall(sample,s))
+        s.extra=nil
+        s.text=string.char(255)
+        assert(not pcall(sample,s))
+        s.text=nil
+        assert(not pcall(hold,{buffer=b,sample=s}))
+        s.text="ok"
+        s.batches.t=s
+        assert(not pcall(sample,s))
+    }, "records");
+    assertThrown!LuauException(saved.read(0, 1));
+    enforce(vm.stats.references == 0);
 }

@@ -1,20 +1,16 @@
 # Meykolau
 
-A library for embedding Luau for D-Language.
+Embed Luau in D applications. Use a VM for synchronous calls or a Runtime for managed tasks, modules, signals and external completions.
 
 ## Build and run
 
-Use Python 3.12+, CMake, Ninja, Git and a native C++ compiler. Run from the repository root. Bootstrap downloads the independently pinned LDC, DUB and Luau LSP releases into the project. Windows bootstrap additionally requires 7-Zip and a configured x64 MSVC developer environment.
+An application needs LDC, DUB, Python 3.12+, CMake, Ninja and a C++ compiler. On Windows use an x64 MSVC developer shell. Prepare the native archives in the **same package directory** that DUB will link. For a DUB registry dependency use `dub fetch meykolau@VERSION`, then `dub list` to locate that version. In its directory run
 
 ```sh
-python3 tools/dev.py bootstrap
 python3 tools/dev.py native
-python3 tools/dev.py verify
-python3 tools/dev.py bench
-python3 tools/dev.py sanitize  # Linux with Clang
 ```
 
-Add `dependency "meykolau" path="../Meykolau"` to a sibling DUB consumer. Run `native` after changing native code. The optimized desktop libraries serve both D profiles. DUB tracks archives and embedded scripts as file dependencies. Use the compiler and DUB in `build/tools` and `--skip-registry=all` for local builds. Only analysis needs Luau LSP. Set `LUAU_LSP` to its executable or place it on PATH to use the CLI check command. The embedding owns its verified Luau source under `build/tools`. The compiled identity includes the source digest and vector/ABI settings.
+This downloads and verifies pinned Luau if missing. It uses the system C++ toolchain and installs no D compiler or language server. Add `dependency "meykolau" version="VERSION"` to the application's `dub.sdl`, replacing VERSION with the selected release. For development from source use `dependency "meykolau" path="../Meykolau"` instead. Run `dub run --compiler=ldc2` from the application. DUB builds the static D library and supplies its native link inputs. Rerun `native` after changing the bridge or Luau. Both D profiles use the same optimized native archives. DUB tracks the archives and embedded scripts.
 
 ```d
 import meykolau;
@@ -30,6 +26,10 @@ void main()
     assert(answer == 42);
 }
 ```
+
+### Developing the library
+
+`python3 tools/dev.py bootstrap` installs the verified LDC, DUB and Luau LSP releases under `build/tools` for development and analyzer checks. Windows bootstrap also needs 7-Zip. Run `python3 tools/dev.py verify` for both profiles and editor tests, `bench` for current workloads and `sanitize` on Linux with Clang for the C++ boundary. Set `LUAU_LSP` or put luau-lsp on PATH for CLI analysis.
 
 ## Ownership and scheduling
 
@@ -54,6 +54,24 @@ The [embedding](examples/embedding/source/app.d), [binary](examples/binary/sourc
 Annotate a class with `@ScriptClass(Ownership.hostOwned)` or `@ScriptClass(Ownership.scriptOwned)`. Put `@Expose` on each public field, method or property accessor that belongs in the script API. A lone getter and a field marked `@ReadOnly` are readonly. Register the type with `vm.register!T()`. Publish a constructor or static method namespace with `vm.exportType!T("Name")`. Construction requires an explicit `@Constructor`. Use `@ScriptValue` for immutable scalar-storage values and `@ScriptCodec!Adapter` for a type with an explicit wire representation.
 
 `vm.objectScope().adopt(object)` establishes a host owner for objects created by native factories. Keep that scope and close it when the owner's resources expire. A script-owned value survives while its wrapper or a host lease is live. A buffer or thread handle received as a typed callback argument or property setter argument expires on return. Call `retain()` to keep an independent handle. The library owns the handles it writes to reflected fields and releases them on replacement or invalidation. Transfers of strings validate UTF-8. Use `ByteString` for arbitrary bytes and `Buffer.read/write` for checked range copies. By-copy array/map conversion checks shape, depth, keys and aggregate size.
+
+Use `@ScriptRecord` on a plain D struct for a closed by-copy table. The public fields supply the declaration and runtime conversion together. Inputs require all non-nullable fields and reject unknown keys. Nested arrays and maps share the conversion budget. Output tables and their copied child tables are frozen. For sparse **output**, use an array of nullable entries and include a logical size. Input arrays must be dense. A frozen table does not freeze a referenced buffer or revoke an object's methods. Reference leaves follow ordinary borrow and transfer rules.
+
+```d
+@ScriptRecord struct Batch
+{
+    string unit;
+    int[] readings;
+}
+
+@Query Batch scale(Batch input)
+{
+    foreach (ref value; input.readings) value *= 2;
+    return input;
+}
+```
+
+`runtime.decide(fn, args)` checks a synchronous boolean predicate. Native operations default to denied in a decision. Opt in a reviewed getter or function with `@Query`, a manual binding with `Declaration.query`, or a delegate with the query flag on `bind` or `registerDelegate`. Field reads are allowed. Writes, scheduling, cold imports and unclassified calls reject the decision even if Luau catches the error. `runtime.readOnly` also guards native effects during host-directed module initialization. The host must enforce resource rights independently. Luau-local state may still change.
 
 Registering a standalone function opts it in. For an overloaded free-function name, mark every intended sibling with `@Expose`. The same filtered declarations drive documentation and dispatch. Each nominal script type name identifies one D type per registry. A consumer can map its own qualified identifiers onto those public names. Manual adapters get callback-scoped handles from `argument(i).read!T()` and independent retentions from `retain!T()`. The library checks arity, singleton string arguments, capability and result count. The handler owns remaining refinements, return type and resource authorization.
 
@@ -85,7 +103,9 @@ A registered script-owned D class may implement `NominalObject` with its owning 
 
 `runtime.schedule(ctx, functionHandle, args...)` queues an existing function under a live Context. Its managed children and subscriptions inherit that owner. Call `task.closeOwnerOnFailure()` when failure of the entry should retire its whole attachment. `ctx.retire()` revokes new admissions synchronously and disposes at the nearest safe point. Module initialization cannot admit subscriptions.
 
-A managed native operation can register owner-thread cleanup with `runtime.executingTask().trackResource(key, dispose)` and remove it on early release. A task retires registrations on completion, failure or cancellation. The cleanup delegate must release native state synchronously without invoking scripts, throwing or reentering the scheduler. Use `executionOwner().trackResource` when an explicitly shared result belongs to the enclosing context.
+Use `ctx.objects.adopt(instance)` for revocable host objects and `ctx.references` for retained VM values. Register native cleanup with `auto handle = ctx.own(&dispose)` or `runtime.executingTask.own(&dispose)`. Call `handle.close()` to release early. Disposal is synchronous and exactly once on the owner thread. Keep it bounded and avoid VM entry or scheduling. Exceptions count towards `runtime.cleanupFailures` and other resources still retire. Fatal runtime errors remain fatal. A task accepts one `onFinish` bookkeeping delegate, which must be nothrow and obeys the same reentry restriction. `canSchedule(count, true)` checks immediate capacity for a fresh context and tasks. It makes no reservation.
+
+For a sleeping owner, give `RuntimeOptions.wake` a `new WakeSignal`. After stepping, drain `hasImmediateWork` and wait only up to the next timer or host deadline with `wake.wait(timeout)`. The event retains a notification until consumed by its single waiter. A worker can complete or request cancellation before the wait, and several notifications can coalesce. Recheck work after waking. Use a positive resume budget for delivery. Worker threads touching D references must be registered with Druntime. See [automation](examples/automation/source/app.d).
 
 Pass the same projection identity to `analysisFiles` and `editorDocumentation` when overriding the default `@host`.
 

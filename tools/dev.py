@@ -149,7 +149,7 @@ def check():
     bad = subprocess.run([*args, fixtures / "negative.luau"], text=True,
                          capture_output=True, timeout=30)
     diagnostic = bad.stdout + bad.stderr
-    if bad.returncode != 1 or any(f"negative.luau({line}," not in diagnostic for line in range(2,12)):
+    if bad.returncode != 1 or any(f"negative.luau({line}," not in diagnostic for line in range(2,14)):
         raise ValueError("Missing intended analyzer diagnostics: " + diagnostic)
     for reason in ("read-only", "missing", "sample", "overload"):
         if reason not in diagnostic.lower():
@@ -266,6 +266,7 @@ def main():
     if opts.command == "bootstrap":
         bootstrap()
     elif opts.command == "native":
+        prepare_source()
         native()
     elif opts.command == "sanitize":
         sanitize()

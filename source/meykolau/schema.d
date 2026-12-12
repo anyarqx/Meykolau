@@ -25,6 +25,16 @@ enum Ownership
     value
 }
 
+/// Closed, by-copy structural table. All instance fields are part of the wire contract.
+struct ScriptRecord
+{
+}
+
+/// Explicitly permitted inside Runtime.readOnly. This does not bypass authority.
+struct Query
+{
+}
+
 struct ScriptValue
 {
 }
@@ -401,6 +411,19 @@ ApiType apiType(T, bool wholeResult = true)()
             ApiType(TypeKind.pack, "", params), apiType!(ReturnType!T)()
         ]);
     }
+    else static if (hasUDA!(T, ScriptRecord))
+    {
+        static assert(is(T == struct) && __traits(isPOD, T), "Expected plain record storage");
+        ApiField[] fields;
+        static foreach (i, name; FieldNameTuple!T)
+        {
+            static assert(__traits(getProtection, __traits(getMember, T,
+                    name)) == "public", "All ScriptRecord fields must be public");
+            fields ~= ApiField(name, apiType!(Fields!T[i], false)(), true);
+            fields[$ - 1].type.freezeCopies();
+        }
+        return ApiType.record(fields);
+    }
     else static if (isAssociativeArray!T)
         return ApiType(TypeKind.map, "", [
         apiType!(KeyType!T, false)(), apiType!(ValueType!T, false)()
@@ -506,6 +529,7 @@ struct Declaration
     Parameter[] parameters;
     Declaration[] overloads;
     Nullable!ApiType writeType;
+    bool query;
 
     // Own all mutable arrays supplied by a manual declaration's caller.
     Declaration snapshot(uint depth = 0)
@@ -639,7 +663,7 @@ package(meykolau) template shape(T)
         enum shape = 3;
     else static if (is(T == class) || hasUDA!(T, ScriptValue))
         enum shape = 8;
-    else static if (isArray!T || isAssociativeArray!T)
+    else static if (isArray!T || isAssociativeArray!T || hasUDA!(T, ScriptRecord))
         enum shape = 6;
     else static if (is(T == R!k, alias R, int k))
         enum shape = k;

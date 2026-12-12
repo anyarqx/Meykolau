@@ -41,6 +41,7 @@ struct RuntimeOptions
 {
     VMOptions vm;
     ModuleLimits modules;
+    WakeSignal wake;
     bool releaseCompileProfile;
     void delegate(Diagnostic) errorSink;
     uint maxContexts = 1024;
@@ -52,6 +53,48 @@ struct RuntimeOptions
     uint maxQueuedEvents = 1024;
 }
 
+/// Early close and owner retirement use the same exactly-once disposal path.
+final class OwnedResource
+{
+    private Runtime runtime;
+    private void delegate() dispose;
+    private Context context;
+    private Task task;
+
+    private this(T)(T owner, void delegate() release)
+    {
+        auto rt = owner.runtime;
+        rt.requireMutation();
+        ensure(release && owner.resources.length < rt.maxConnections,
+                "OwnedResource limit", Failure.limit);
+        runtime = rt;
+        dispose = release;
+        static if (is(T == Task))
+            task = owner;
+        else
+            context = owner;
+        owner.resources[this] = true;
+    }
+
+    void close()
+    {
+        if (!runtime)
+            return;
+        runtime.requireMutation();
+        auto rt = runtime;
+        auto release = dispose;
+        if (task)
+            task.resources.remove(this);
+        else
+            context.resources.remove(this);
+        task = null;
+        context = null;
+        runtime = null;
+        dispose = null;
+        rt.cleanupNative(release);
+    }
+}
+
 final class Context
 {
     private Runtime runtime;
@@ -59,6 +102,8 @@ final class Context
     private bool[Context] children;
     private bool[int] ownedTasks, ownedSubscriptions;
     private ReferenceScope values;
+    private ObjectScope instances;
+    private bool[OwnedResource] resources;
     private void delegate()[Object] sources;
     private bool closed, retiring;
     /// Schedule idempotent disposal at the next idle scheduler boundary.
@@ -107,23 +152,25 @@ final class Context
         return values;
     }
 
-    /// Track bounded native cleanup that runs on the VM owner thread at retirement.
-    void trackResource(Object key, void delegate() dispose)
+    @property ObjectScope objects()
     {
         runtime.requireMutation();
-        ensure(alive && key && dispose && key !in sources
-                && sources.length < runtime.maxConnections, "Context resource limit", Failure.limit);
-        sources[key] = dispose;
+        ensure(alive, "Context closed");
+        if (!instances)
+            instances = runtime.vm.objectScope();
+        return instances;
     }
 
-    void releaseResource(Object key)
+    OwnedResource own(void delegate() release)
     {
         runtime.checkThread();
-        sources.remove(key);
+        ensure(alive, "Context closed");
+        return new OwnedResource(this, release);
     }
 
     Context child()
     {
+        runtime.requireMutation();
         runtime.vm.ownerCheck();
         ensure(alive, "Context closed");
         return new Context(runtime, this);
@@ -167,6 +214,12 @@ final class Context
             foreach (id; ctx.ownedTasks.keys)
                 if (auto task = id in runtime.tasks)
                     runtime.finish(*task, TaskStatus.cancelled);
+            foreach (resource; ctx.resources.keys)
+                resource.close();
+            ctx.resources = null;
+            if (ctx.instances)
+                ctx.instances.close();
+            ctx.instances = null;
             foreach (closeSource; ctx.sources.values)
                 closeSource();
             foreach (id; ctx.ownedSubscriptions.keys)
@@ -220,23 +273,24 @@ final class Task
     private bool timed, eventQueued, queued;
     private double since, deadline;
     private ulong sequence;
-    private void delegate()[Object] disposers;
+    private bool[OwnedResource] resources;
+    private void delegate(TaskStatus) nothrow terminal;
 
-    /// A native operation that cannot outlive this execution. Cleanup must only retire host state.
-    void trackResource(Object key, void delegate() dispose)
+    OwnedResource own(void delegate() release)
     {
         checkThread();
-        ensure(runtime && runtime.current is this && !cancelRequested, "Inactive task owner");
-        runtime.requireMutation();
-        ensure(key && dispose && key !in disposers
-                && disposers.length < runtime.maxConnections, "Task resource limit", Failure.limit);
-        disposers[key] = dispose;
+        ensure(runtime && runtime.current is this && context.alive
+                && !cancelRequested, "Inactive task owner");
+        return new OwnedResource(this, release);
     }
 
-    void releaseResource(Object key)
+    /// A single owner-thread bookkeeping notification. No VM calls or scheduling.
+    void onFinish(void delegate(TaskStatus) nothrow mark)
     {
         checkThread();
-        disposers.remove(key);
+        ensure(runtime && mark && !terminal, "Inactive or observed task");
+        runtime.requireMutation();
+        terminal = mark;
     }
 
     private bool retireOwnerOnFailure;
@@ -324,12 +378,50 @@ struct RuntimeStats
     size_t tasks, ready, timers, connections, waiters, pendingOperations, modules;
     size_t completed, failed, cancelled;
     size_t queuedBytes, peakQueuedBytes, queuedEvents;
-    size_t contexts, waitingTasks, loadedModules, failedModules;
+    size_t contexts, waitingTasks, loadedModules, failedModules, cleanupFailures;
 }
 
 final class Runtime
 {
     private VM machine;
+    private size_t failedCleanup;
+
+    /// Available even after close. Host exception text is never passed to scripts.
+    size_t cleanupFailures()
+    {
+        checkThread();
+        return failedCleanup;
+    }
+
+    private void cleanupNative(void delegate() release)
+    {
+        machine.cleaning = true;
+        scope (exit)
+            machine.cleaning = false;
+        try
+        {
+            release();
+        }
+        catch (Exception)
+        {
+            if (failedCleanup < size_t.max)
+                ++failedCleanup;
+        }
+    }
+
+    uint taskLimit()
+    {
+        checkThread();
+        return maxTasks;
+    }
+
+    bool canSchedule(size_t count, bool newContext = false)
+    {
+        checkThread();
+        return !closed && count <= maxTasks - tasks.length && (!newContext
+                || contexts.length < maxContexts);
+    }
+
     private Modules modules;
     private bool releaseCompileProfile;
     private Context root;
@@ -392,15 +484,16 @@ final class Runtime
         machine = new VM(options.vm);
         errorSink = options.errorSink;
         notices = new Cancellation;
+        notices.wake = machine.cancellation.wake = options.wake;
         scope (failure)
             machine.shutdown();
         releaseCompileProfile = options.releaseCompileProfile;
         modules = new Modules(machine, options.modules, releaseCompileProfile);
-        auto requireFn = machine.bind(&modules.lookup);
+        auto requireFn = machine.bind(&modules.lookup, true);
         scope (exit)
             requireFn.release();
         machine.install("require", requireFn);
-        channel = new Mailbox(options.completionBytes);
+        channel = new Mailbox(options.completionBytes, options.wake);
         maxPending = options.maxPending;
         maxTasks = options.maxTasks;
         maxTimers = options.maxTimers;
@@ -486,6 +579,7 @@ final class Runtime
     private void checkThread()
     {
         auto phase = machine.phase;
+        ensure(!machine.cleaning, "Scheduler unavailable during cleanup");
     }
 
     @property VM vm()
@@ -513,27 +607,22 @@ final class Runtime
         auto cache = modules.cacheCounts;
         return RuntimeStats(machine.stats, tasks.length, liveReady, liveTimers, subscriptions.length,
                 waiters.length, pending, modules.count, completed, failed, cancelled,
-                bytes[0], bytes[1], queuedEvents, contexts.length, waiting, cache[0], cache[1]);
+                bytes[0], bytes[1], queuedEvents, contexts.length, waiting,
+                cache[0], cache[1], failedCleanup);
     }
 
     bool hasImmediateWork()
     {
         machine.ownerCheck();
-        return liveReady || cleanup.length || checking.length || notices.requested
-            || (tasks.length && machine.cancellation.requested) || (pending && channel.ready);
+        return liveReady || cleanup.length || checking.length || (tasks.length
+                && notices.requested) || (tasks.length
+                && machine.cancellation.requested) || (pending && channel.ready);
     }
 
-    private bool deciding, decisionViolation;
-
-    /// Native mutators exposed in this VM can participate in a read-only decision window.
     void requireMutation()
     {
         checkThread();
-        if (deciding)
-        {
-            decisionViolation = true;
-            throw new LuauException(Failure.permission, "Mutation unavailable during decision");
-        }
+        machine.effect();
     }
 
     /// Scope administrative admission to a synchronous host check. An attempted
@@ -541,18 +630,22 @@ final class Runtime
     void readOnly(scope void delegate() action)
     {
         requireMutation();
-        deciding = true;
+        machine.deciding = true;
         scope (exit)
         {
-            deciding = false;
-            decisionViolation = false;
+            machine.deciding = false;
+            machine.decisionViolation = false;
         }
         action();
-        ensure(!decisionViolation, "Rejected decision side effect", Failure.permission);
+        ensure(!machine.decisionViolation, "Rejected decision side effect", Failure.permission);
     }
 
     bool decide(Args...)(Function predicate, Args args)
     {
+        requireMutation();
+        machine.predicate = true;
+        scope (exit)
+            machine.predicate = false;
         bool approved;
         readOnly({ approved = predicate.call!bool(args); });
         return approved;
@@ -1040,12 +1133,12 @@ final class Runtime
         }
         scope (exit)
         {
-            auto dispose = task.disposers;
-            task.disposers = null;
-            foreach (release; dispose.byValue)
-                release();
-            unqueue(task);
+            task.token.detach();
             task.state = status;
+            foreach (resource; task.resources.keys)
+                resource.close();
+            task.resources = null;
+            unqueue(task);
             releaseTimer(task);
             releaseEvent(task);
             task.payload.release();
@@ -1090,6 +1183,14 @@ final class Runtime
                 cancelled++;
             else
                 completed++;
+            if (task.terminal)
+            {
+                machine.cleaning = true;
+                scope (exit)
+                    machine.cleaning = false;
+                task.terminal(status);
+                task.terminal = null;
+            }
         }
         machine.retireThread(managedThreads, task.driver);
         detach(task);
@@ -1274,7 +1375,7 @@ final class Runtime
                 current = null;
                 continue;
             }
-            if (current.cancelRequested || machine.cancellation.requested)
+            if (!current.context.alive || current.cancelRequested || machine.cancellation.requested)
             {
                 finish(current, TaskStatus.cancelled);
                 current = null;
@@ -1393,6 +1494,7 @@ final class Runtime
             closed = true;
         }
         closed = true;
+        notices.detach();
         channel.detach();
         errorSink = null;
         modules.close();
@@ -1403,6 +1505,7 @@ final class Runtime
         emitSource.release();
         closeSource.release();
         root.dispose();
+        timers = heapify!later(cast(Timer[]) null);
         managedThreads.release();
         cleanup = null;
         checking = ready = deferred = null;
@@ -1541,10 +1644,8 @@ final class Connection
     }
 }
 
-// DUB source dependencies inherit the consumer's -unittest switch.
-version (MeykolauTests):
-
-unittest
+// Keep library tests separate from consumer test builds.
+version (MeykolauTests)  : unittest
 {
     import std.exception : enforce, assertThrown;
 
@@ -2712,4 +2813,144 @@ unittest
     foreach (i; 0 .. 8)
         rt.step(i, 8);
     enforce(task.status == TaskStatus.completed, task.diagnostic);
+}
+
+@ScriptClass(Ownership.hostOwned)
+private class OwnedProbe
+{
+    @Expose int value = 7;
+    @Expose @Query int read()
+    {
+        return value;
+    }
+
+    @Expose void reset()
+    {
+        value = 0;
+    }
+}
+
+unittest
+{
+    import std.exception : enforce, assertThrown;
+
+    auto rt = new Runtime;
+    auto vm = rt.vm;
+    scope (exit)
+        rt.close();
+    vm.register!OwnedProbe();
+    auto parent = rt.context.child();
+    auto child = parent.child();
+    auto probe = child.objects.adopt(new OwnedProbe);
+    vm.setGlobal("probe", probe);
+    int effects, retired, signals;
+    vm.registerDelegate("touch", () { ++effects; });
+    auto d = Declaration("manualEffect", apiType!bool);
+    d.kind = MemberKind.function_;
+    vm.registerManual(d, (c) { ++effects; c.append(true); });
+    vm.registerDelegate("acquire", delegate void() {
+        rt.executingTask.own({
+            ++retired;
+            throw new Exception("native cleanup failure");
+        });
+    });
+    rt.addModule("@project/unused.luau", "return 25");
+    auto waiting = rt.start("acquire(); task.wait(60)", "holding", child);
+    waiting.onFinish((status) nothrow{
+        if (status == TaskStatus.cancelled)
+            ++signals;
+    });
+    rt.step(0, 1);
+    auto approve = vm.execute!Function("return function() return probe:read()==7 end", "query");
+    scope (exit)
+        approve.release();
+    enforce(rt.decide(approve));
+    foreach (body; [
+        "touch()", "manualEffect()", "probe:reset()", "probe.value = 9",
+        "require('@project/unused')"
+    ])
+    {
+        auto f = vm.execute!Function(
+                "return function() pcall(function() " ~ body ~ " end); return true end", "decision");
+        scope (exit)
+            f.release();
+        assertThrown!LuauException(rt.decide(f));
+    }
+    enforce(!effects && probe.value == 7);
+    vm.execute("touch(); probe.value = 11", "normal");
+    enforce(effects == 1 && probe.value == 11);
+    auto early = parent.own({ ++retired; });
+    early.close();
+    early.close();
+    auto conn = rt.newSignal!int(child);
+    auto saved = conn.observer();
+    scope (exit)
+        saved.release();
+    child.own({ ++retired; rt.step(0, 1); });
+    parent.own({ ++retired; vm.execute("touch()", "cleanup"); });
+    parent.own({ ++retired; throw new Exception("teardown failure"); });
+    parent.requestClose();
+    assertThrown!LuauException(child.child());
+    rt.step(0, 0);
+    parent.close();
+    enforce(retired == 5 && signals == 1 && waiting.status == TaskStatus.cancelled);
+    enforce(rt.stats.cleanupFailures == 4 && !rt.stats.tasks && rt.stats.contexts == 1);
+    enforce(effects == 1
+            && !vm.execute!bool("return (pcall(function() return probe.value end))", "revoked"));
+    rt.close();
+    enforce(rt.cleanupFailures == 4 && !waiting.cancellation.requested);
+}
+
+unittest
+{
+    import std.exception : enforce;
+    import core.thread : Worker = Thread;
+    import core.sync.barrier : Barrier;
+
+    RuntimeOptions options;
+    options.wake = new WakeSignal;
+    auto rt = new Runtime(options);
+    scope (exit)
+        rt.close();
+    import std.exception : assertThrown;
+
+    assertThrown!LuauException(options.wake.wait(-1.msecs));
+    auto token = rt.start("task.wait(10)", "waiter").cancellation;
+    rt.step(0, 1);
+    auto gate = new Barrier(2);
+    auto worker = new Worker({ gate.wait(); token.request(); });
+    worker.start();
+    gate.wait();
+    enforce(options.wake.wait(2000.msecs));
+    worker.join();
+    rt.step(0, 1);
+    enforce(!rt.stats.tasks && !rt.hasImmediateWork);
+    auto mailbox = new Mailbox(100, options.wake);
+    auto a = new Completion!int(mailbox, 1);
+    auto b = new Completion!int(mailbox, 2);
+    enforce(a.succeed(1) && b.succeed(2) && !a.succeed(1));
+    enforce(options.wake.wait(10.msecs) && !options.wake.wait(1.msecs));
+    enforce(mailbox.pop() == 1 && mailbox.pop() == 2);
+    // Publish into a queue being drained, then across the empty transition.
+    auto c = new Completion!int(mailbox, 3);
+    auto d = new Completion!int(mailbox, 4);
+    auto e = new Completion!int(mailbox, 5);
+    enforce(c.succeed(3) && options.wake.wait(10.msecs));
+    auto sender = new Worker({
+        gate.wait();
+        enforce(d.succeed(4));
+        gate.wait();
+        gate.wait();
+        enforce(e.succeed(5));
+    });
+    sender.start();
+    gate.wait();
+    gate.wait();
+    enforce(mailbox.pop() == 3 && mailbox.pop() == 4 && !options.wake.wait(1.msecs));
+    gate.wait();
+    enforce(options.wake.wait(2000.msecs) && mailbox.pop() == 5);
+    sender.join();
+    auto pending = new Completion!int(mailbox, 6);
+    mailbox.detach();
+    enforce(!pending.succeed(3) && !options.wake.wait(1.msecs));
 }

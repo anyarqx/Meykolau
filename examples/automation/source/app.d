@@ -37,7 +37,9 @@ void configure(bool threaded, R)(ref R registry)
 
 void simulate(bool threaded)(bool projection)
 {
-    auto runtime = new Runtime;
+    RuntimeOptions options;
+    options.wake = new WakeSignal;
+    auto runtime = new Runtime(options);
     scope (exit)
         runtime.close();
     configure!threaded(runtime);
@@ -61,8 +63,8 @@ void simulate(bool threaded)(bool projection)
         if (!report.pending)
             break;
         static if (threaded)
-            if (report.pendingExternal)
-                Worker.sleep(1.msecs);
+            if (report.pendingExternal && !report.ready && report.nextWake.isNull)
+                enforce(options.wake.wait(2000.msecs), "Sensor timed out");
     }
     enforce(task.status == TaskStatus.completed, task.diagnostic);
     auto idle = runtime.start("readSensor(0)", "@project/idle.luau", ctx);

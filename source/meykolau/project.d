@@ -212,9 +212,7 @@ version (Windows) Project snapshotProject(string directory, ModuleLimits limits 
 }
 
 // DUB source dependencies inherit the consumer's -unittest switch.
-version (MeykolauTests):
-
-unittest
+version (MeykolauTests)  : unittest
 {
     import std.exception : enforce;
     import std.file : mkdir, rmdirRecurse, tempDir, write;

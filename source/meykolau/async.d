@@ -1,6 +1,6 @@
 module meykolau.async;
 
-import meykolau.vm : Function, number;
+import meykolau.vm : Function, number, WakeSignal;
 import meykolau.schema : AsyncBinding;
 import meykolau.compiler : LuauException, checkText;
 import core.sync.mutex : Mutex;
@@ -32,9 +32,11 @@ package(meykolau) final class Mailbox
     }
 
     Entry first, last;
-    this(size_t limit)
+    WakeSignal wake;
+    this(size_t limit, WakeSignal wake = null)
     {
         this.limit = limit;
+        this.wake = wake;
         lock = new Mutex;
     }
     // All linkage belongs to the mailbox lock. Each pending operation owns one node.
@@ -90,6 +92,7 @@ package(meykolau) final class Mailbox
         synchronized (lock)
         {
             attached = false;
+            wake = null;
         }
     }
 }
@@ -143,6 +146,7 @@ package(meykolau) abstract class Pending
 
     private bool publish(T result, string error, size_t size, bool success)
     {
+        WakeSignal notify;
         synchronized (channel.lock)
         {
             if (!channel.attached || closed || published)
@@ -170,9 +174,13 @@ package(meykolau) abstract class Pending
                     message = error[0 .. size].idup;
             }
             published = true;
+            if (!channel.first)
+                notify = channel.wake;
             channel.append(entry);
-            return true;
         }
+        if (notify)
+            notify.notify();
+        return true;
     }
 
     private void discard()

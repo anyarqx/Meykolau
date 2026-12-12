@@ -256,6 +256,8 @@ package(meykolau) final class Modules
             throw new LuauException(Failure.moduleLoad,
                     "Module cycle: " ~ (chain ~ unit.key).join(" -> "));
         case Unit.State.unloaded:
+            if (vm.predicate)
+                vm.effect();
             break;
         }
         verify(chain.length < limits.dependencyDepth, "Module dependency depth limit");

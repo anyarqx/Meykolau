@@ -54,6 +54,19 @@ private bool add(bool hidden)
     return (cast(long) left + right).to!int;
 }
 
+@ScriptRecord struct ReadingBatch
+{
+    string unit;
+    int[] readings;
+}
+
+@Query ReadingBatch calibrated(ReadingBatch batch)
+{
+    foreach (ref value; batch.readings)
+        value *= 2;
+    return batch;
+}
+
 void main(string[] args)
 {
     VMOptions options;
@@ -61,6 +74,7 @@ void main(string[] args)
     auto vm = new VM(options);
     scope (exit)
         vm.close();
+    vm.registerFunction!calibrated("calibrated");
     vm.registerFunction!add("add");
     vm.register!Counter();
     vm.register!Reading();

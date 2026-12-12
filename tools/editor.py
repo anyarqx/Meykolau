@@ -51,6 +51,7 @@ def main(executable, definitions, fixture, documentation, scenario):
             "uri": uri, "languageId": "luau", "version": 1, "text": text}})
         probes = [
             ("counter:increment", "increment", ("Counter", "number", "Adds a signed amount")),
+            ("local batch = calibrated", "calibrated", ("readings", "number", "unit")),
             ("add(counter.value)", "value", ("number",)),
             ('createDevice("Sensor"):sample', "sample", ("Sensor", "number")),
         ] if scenario == "embedding" else [

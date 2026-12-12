@@ -17,9 +17,8 @@ HELP";
 
 private int runEntry(Project project, string entry)
 {
-    import core.thread : Thread;
-
     RuntimeOptions options;
+    options.wake = new WakeSignal;
     options.vm.logSink = line => writeln(line);
     bool failed;
     options.errorSink = (Diagnostic d) {
@@ -41,8 +40,15 @@ private int runEntry(Project project, string entry)
         auto report = runtime.step(elapsed.total!"usecs" / 1e6, 256);
         if (!report.pending)
             break;
-        if (!report.ready)
-            Thread.sleep(1.msecs);
+        if (!runtime.hasImmediateWork)
+        {
+            import std.algorithm : min;
+
+            auto until = min(30.0, report.nextWake.get(30.0));
+            auto left = until * 1000 - (MonoTime.currTime - start).total!"msecs";
+            if (left > 0)
+                options.wake.wait((cast(long) left).msecs);
+        }
     }
     return failed || task.status != TaskStatus.completed ? 1 : 0;
 }

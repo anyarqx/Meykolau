@@ -142,7 +142,7 @@ def check_version(binary, version):
 from functools import cache
 
 
-def bootstrap():
+def prepare_source():
     TOOLS.mkdir(parents=True, exist_ok=True)
     commit = LOCK["luau"]
     source = TOOLS / ("luau-" + commit)
@@ -154,6 +154,9 @@ def bootstrap():
             with tarfile.open(archive) as files:
                 files.extractall(temp, filter="data")
             (Path(temp) / source.name).rename(source)
+
+def bootstrap():
+    prepare_source()
     for key, binary in (("ldc", LDC), ("dub", DUB), ("lsp", LSP)):
         install_tool(key, binary)
 

@@ -17,3 +17,6 @@ assert(rest == "standby")
 local sum: Reading = reading(1) + reading(2)
 assert(sum.amount == 3)
 assert(calibration[1][2] == 2)
+
+local batch = calibrated({ unit = "V", readings = { 2, 3 } })
+assert(batch.readings[2] == 6 and table.isfrozen(batch) and table.isfrozen(batch.readings))

@@ -1,7 +1,7 @@
 name "meykolau"
 description "Luau embedding for D"
 license "MIT"
-targetType "sourceLibrary"
+targetType "staticLibrary"
 libs "meyko_bridge" "Luau.Compiler" "Luau.Ast" "Luau.Bytecode" "Luau.VM" "Luau.Common" "stdc++" platform="posix"
 stringImportPaths "std"
 libs "meyko_bridge" "Luau.Compiler" "Luau.Ast" "Luau.Bytecode" "Luau.VM" "Luau.Common" "bcrypt" platform="windows-x86_64-ldc"
@@ -15,7 +15,7 @@ extraDependencyFiles "build/desktop/lib/meyko_bridge.lib" "build/desktop/lib/Lua
 extraDependencyFiles "std/task.luau" "std/signal.luau"
 
 configuration "library" {
-    targetType "sourceLibrary"
+    targetType "staticLibrary"
 }
 configuration "unittest" {
     versions "MeykolauTests"

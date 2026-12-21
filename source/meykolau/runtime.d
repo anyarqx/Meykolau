@@ -423,6 +423,42 @@ final class Runtime
     }
 
     private Modules modules;
+    private string delegate(OpaqueUserdata) moduleRequest;
+
+    /// Resolve an application handle to a catalog request. Called before every
+    /// cache lookup, so a retired handle cannot retain import authority.
+    void resolveModuleHandles(string delegate(OpaqueUserdata) resolve)
+    {
+        machine.ownerCheck();
+        ensure(machine.phase == Phase.configuring && !moduleRequest && resolve,
+                "Invalid module resolver", Failure.configuration);
+        moduleRequest = resolve;
+    }
+
+    private Value importModule(Value input)
+    {
+        import std.sumtype : match;
+        import std.utf : validate;
+
+        string request;
+        input.match!((v) {
+            static if (is(typeof(v) == ByteString))
+            {
+                auto text = cast(string) v.bytes;
+                validate(text);
+                request = text;
+            }
+            else static if (is(typeof(v) == OpaqueUserdata))
+            {
+                ensure(moduleRequest !is null, "Unsupported module handle");
+                request = moduleRequest(v);
+            }
+            else
+                throw new LuauException(Failure.argument, "Expected module request");
+        });
+        return modules.lookup(request);
+    }
+
     private bool releaseCompileProfile;
     private Context root;
     private uint maxContexts;
@@ -458,6 +494,12 @@ final class Runtime
     private int nextConnection;
     private uint maxConnections;
     private Function makeSignal;
+    private struct Dispatch
+    {
+        size_t limit;
+        Task[] listeners;
+    }
+    private Dispatch* dispatch;
     private Function connectSource, emitSource, closeSource;
     private Mailbox channel;
     private uint maxPending, pending;
@@ -489,7 +531,7 @@ final class Runtime
             machine.shutdown();
         releaseCompileProfile = options.releaseCompileProfile;
         modules = new Modules(machine, options.modules, releaseCompileProfile);
-        auto requireFn = machine.bind(&modules.lookup, true);
+        auto requireFn = machine.bind(&importModule, true);
         scope (exit)
             requireFn.release();
         machine.install("require", requireFn);
@@ -757,6 +799,8 @@ final class Runtime
     {
         requireMutation();
         ensure(!modules.initializing && jobs.length == ids.length, "Invalid signal admission");
+        if (dispatch && jobs.length > dispatch.limit)
+            throw new LuauException(Failure.limit, "Listener batch limit");
         if (jobs.length > maxTasks - tasks.length)
             throw new LuauException(Failure.limit, "Signal queue limit");
         if (jobs.length > maxQueuedEvents - queuedEvents
@@ -804,6 +848,8 @@ final class Runtime
             retained[i] = Table.init;
             queue(t);
         }
+        if (dispatch)
+            dispatch.listeners = batch;
         if (waiting.length)
             maintain();
     }
@@ -1497,6 +1543,7 @@ final class Runtime
         notices.detach();
         channel.detach();
         errorSink = null;
+        moduleRequest = null;
         modules.close();
         foreach (id; subscriptions.keys)
             unsubscribe(id);
@@ -1612,6 +1659,19 @@ final class Connection
     void emit(Args args)
     {
         owner.emitSource.call(source, args);
+    }
+
+    /// Admit the entire listener batch or fail before scheduling any listener.
+    /// Existing waiters already own their tasks. Only newly created jobs are returned.
+    Task[] emitBounded(size_t limit, Args args)
+    {
+        auto rt = owner;
+        ensure(!rt.dispatch, "Nested event admission");
+        auto batch = Runtime.Dispatch(limit);
+        rt.dispatch = &batch;
+        scope (exit) rt.dispatch = null;
+        rt.emitSource.call(source, args);
+        return batch.listeners;
     }
 
     void close()
@@ -2954,3 +3014,44 @@ unittest
     mailbox.detach();
     enforce(!pending.succeed(3) && !options.wake.wait(1.msecs));
 }
+
+unittest
+{
+    import std.exception : enforce, assertThrown;
+    auto rt = new Runtime;
+    scope (exit) rt.close();
+    auto s = rt.newSignal!int();
+    int total;
+    auto a = s.connect((v) { total += v; });
+    auto b = s.connect((v) { total += v; });
+    assertThrown!LuauException(s.emitBounded(1, 2));
+    enforce(!rt.stats.tasks);
+    auto tasks = s.emitBounded(2, 3);
+    enforce(tasks.length == 2);
+    b.disconnect();
+    rt.step(0, 10);
+    enforce(total == 3);
+    a.disconnect();
+    enforce(!s.emitBounded(0, 1).length);
+}
+
+unittest
+{
+    import std.exception : enforce;
+    auto rt = new Runtime;
+    scope (exit) rt.close();
+    rt.addModule("@project/example.luau", "return {}");
+    bool valid = true;
+    rt.resolveModuleHandles((handle) {
+        ensure(valid, "Retired module");
+        return "@project/example";
+    });
+    rt.vm.register!ModuleToken();
+    auto token = new ModuleToken;
+    rt.vm.setGlobal("token", token);
+    enforce(rt.vm.execute!bool("return require(token) == require('@project/example')", "alias"));
+    valid = false;
+    enforce(rt.vm.execute!bool("return not pcall(require,token)", "revoked"));
+}
+
+@ScriptClass(Ownership.scriptOwned) private final class ModuleToken {}

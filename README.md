@@ -105,6 +105,10 @@ A registered script-owned D class may implement `NominalObject` with its owning 
 
 Use `ctx.objects.adopt(instance)` for revocable host objects and `ctx.references` for retained VM values. Register native cleanup with `auto handle = ctx.own(&dispose)` or `runtime.executingTask.own(&dispose)`. Call `handle.close()` to release early. Disposal is synchronous and exactly once on the owner thread. Keep it bounded and avoid VM entry or scheduling. Exceptions count towards `runtime.cleanupFailures` and other resources still retire. Fatal runtime errors remain fatal. A task accepts one `onFinish` bookkeeping delegate, which must be nothrow and obeys the same reentry restriction. `canSchedule(count, true)` checks immediate capacity for a fresh context and tasks. It makes no reservation.
 
+Use `runtime.resolveModuleHandles` during configuration for applications with native module handles. Validate the borrowed userdata and return the selected absolute catalog request. Resolution runs even for cached exports. The analyzer resolves literal paths. For dynamic references annotate a local alias of `require` with the handle input and an unknown return type.
+
+`signal.emitBounded(limit, args)` admits at most that many new listeners as one batch. The returned tasks run under their subscriber contexts. A host can use their terminal callbacks for in-flight accounting. Existing waiters keep their own task slots.
+
 For a sleeping owner, give `RuntimeOptions.wake` a `new WakeSignal`. After stepping, drain `hasImmediateWork` and wait only up to the next timer or host deadline with `wake.wait(timeout)`. The event retains a notification until consumed by its single waiter. A worker can complete or request cancellation before the wait, and several notifications can coalesce. Recheck work after waking. Use a positive resume budget for delivery. Worker threads touching D references must be registered with Druntime. See [automation](examples/automation/source/app.d).
 
 Pass the same projection identity to `analysisFiles` and `editorDocumentation` when overriding the default `@host`.

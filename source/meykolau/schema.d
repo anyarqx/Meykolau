@@ -1387,6 +1387,21 @@ struct ApiRegistry
                     ? " extends " ~ classes[key].base : "") ~ " with\n";
             foreach (m; classes[key].members)
             {
+                // Large function intersections exhaust the definition loader's
+                // complexity budget. Extern methods support repeated signatures.
+                if (m.overloads.length > 8)
+                {
+                    foreach (alt; m.overloads)
+                    {
+                        string[] args = ["self"];
+                        foreach (p; alt.parameters)
+                            args ~= p.name ~ ": " ~ p.type.render() ~ (p.optional
+                                    && p.type.kind != TypeKind.optional ? "?" : "");
+                        text ~= "    function " ~ m.name ~ "(" ~ args.join(", ")
+                            ~ "): " ~ alt.type.render() ~ "\n";
+                    }
+                    continue;
+                }
                 text ~= "    " ~ (m.writable && m.writeType.isNull
                         ? "" : "read ") ~ m.name ~ ": " ~ (m.callable
                         ? m.signature(key) : m.type.render()) ~ "\n";

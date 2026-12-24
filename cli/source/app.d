@@ -20,6 +20,9 @@ private int runEntry(Project project, string entry)
     RuntimeOptions options;
     options.wake = new WakeSignal;
     options.vm.logSink = line => writeln(line);
+    // The developer owns this terminal and must not lose output to a server's quota.
+    with (options.vm.limits)
+        logMessagesPerSecond = logBytesPerSecond = logMessageBytes = uint.max;
     bool failed;
     options.errorSink = (Diagnostic d) {
         failed = true;
@@ -113,7 +116,9 @@ int main(string[] args)
                 if (baseName(entry).startsWith("test_"))
                 {
                     ++count;
-                    failures += runEntry(project, entry);
+                    immutable failed = runEntry(project, entry) != 0;
+                    failures += failed;
+                    writeln(failed ? "FAIL " : "ok   ", entry);
                 }
             enforce(count, "No test_*.luau entries found");
             writeln(count, " test entries, ", failures, " failed");

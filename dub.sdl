@@ -1,6 +1,8 @@
 name "meykolau"
 description "Luau embedding for D"
 license "MIT"
+subPackage "limits"
+dependency "meykolau:limits" version="*"
 targetType "staticLibrary"
 libs "meyko_bridge" "Luau.Compiler" "Luau.Ast" "Luau.Bytecode" "Luau.VM" "Luau.Common" "stdc++" platform="posix"
 stringImportPaths "std"

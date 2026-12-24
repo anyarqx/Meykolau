@@ -34,7 +34,7 @@ void main()
         assert(task.wait(1) == 1)
     }, "@project/smoke.luau");
     rt.step(0, StepBudget(8, 500.msecs));
-    enforce(task.status == TaskStatus.waiting, task.diagnostic);
+    enforce(task.status == TaskStatus.waiting, task.diagnostic.message);
     rt.step(1, 8);
-    enforce(task.status == TaskStatus.completed && meter.count == 1, task.diagnostic);
+    enforce(task.status == TaskStatus.completed && meter.count == 1, task.diagnostic.message);
 }

@@ -28,8 +28,8 @@ void main()
     auto vm = new VM;
     scope (exit)
         vm.close();
-    vm.registerFunction!add("add");
-    vm.registerFunction!checksum("checksum");
+    vm.registerFunction!add();
+    vm.registerFunction!checksum();
     Declaration manual;
     manual.name = "manualAdd";
     manual.kind = MemberKind.function_;
@@ -182,7 +182,7 @@ void main()
             }, "fanout");
             rt.step(0, 1024);
             enforce(rt.step(1, 1024).pending == 0
-                && task.status == TaskStatus.completed, task.diagnostic);
+                && task.status == TaskStatus.completed, task.diagnostic.message);
         });
     }
     sample("context-handles", 1000, {
@@ -232,7 +232,8 @@ void main()
         rt.addModule("@project/library.luau", "return 7");
         auto task = rt.start("for i=1,1000 do assert(require('./library') == 7) end",
             "@project/main.luau");
-        enforce(rt.step(0, 2).pending == 0 && task.status == TaskStatus.completed, task.diagnostic);
+        enforce(rt.step(0, 2).pending == 0 && task.status == TaskStatus.completed,
+            task.diagnostic.message);
     });
     transferredResults();
     persistent();

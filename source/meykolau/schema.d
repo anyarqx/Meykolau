@@ -1,6 +1,7 @@
 module meykolau.schema;
 
 import meykolau.compiler;
+import meykolau.native : numberText, Tag;
 import std.traits;
 import std.json : JSONValue;
 import std.typecons : Nullable, isTuple;
@@ -8,20 +9,26 @@ import std.algorithm : sort, min, max, canFind;
 import std.meta : AliasSeq, Filter;
 import std.array : join;
 
+/// A Luau `vector` with three 32-bit components.
 struct Vector
 {
     float x, y, z;
 }
 
+/// A Luau string of arbitrary bytes. Plain `string` parameters must be UTF-8.
 struct ByteString
 {
     immutable(ubyte)[] bytes;
 }
 
+/// Who decides how long a published object lives.
 enum Ownership
 {
+    /// The host adopts the object into an `ObjectScope` or publishes it as a global.
     hostOwned,
+    /// The object lives as long as a script or an `ObjectLease` holds it.
     scriptOwned,
+    /// Copied on every use. Only for `@ScriptValue`.
     value
 }
 
@@ -35,15 +42,18 @@ struct Query
 {
 }
 
+/// Marks a plain struct that scripts receive as an immutable copy with members.
 struct ScriptValue
 {
 }
 
+/// Marks a type that crosses the boundary as `Adapter.Wire`, through `encode` and `decode`.
 struct ScriptCodec(Adapter)
 {
     alias codec = Adapter;
 }
 
+/// Marks a class that scripts use by reference.
 struct ScriptClass
 {
     Ownership ownership;
@@ -58,28 +68,35 @@ package(meykolau) struct AsyncBinding
 }
 
 package(meykolau) enum analysisHeader = "--!strict\n-- Meykolau analysis projection\n";
+
+/// Makes a member or an overload part of the script API. Nothing is exposed without it.
 struct Expose
 {
 }
 
+/// Makes a constructor or a static factory callable as `Type.new`.
 struct Constructor
 {
 }
 
+/// Lets scripts read an exposed field but not write it.
 struct ReadOnly
 {
 }
 
+/// Replaces the D name in the script API.
 struct ScriptName
 {
     string name;
 }
 
+/// Text for the editor and the reference.
 struct Description
 {
     string text;
 }
 
+/// Hides a declaration from VMs whose `VMOptions.capabilities` lack this name.
 struct Capability
 {
     string name;
@@ -174,12 +191,6 @@ package(meykolau) template publicName(alias symbol)
         enum publicName = __traits(identifier, symbol);
 }
 
-private void schemaCheck(bool ok, string reason)
-{
-    if (!ok)
-        throw new LuauException(Failure.configuration, reason);
-}
-
 private bool reserved(string name) @safe pure
 {
     return [
@@ -189,6 +200,7 @@ private bool reserved(string name) @safe pure
     ].canFind(name);
 }
 
+/// Whether a name can be a global or a member in Luau.
 bool isExportIdentifier(string name) @safe pure
 {
     import std.ascii : isAlpha, isAlphaNum;
@@ -203,10 +215,11 @@ bool isExportIdentifier(string name) @safe pure
 
 package(meykolau) void identifier(string name)
 {
-    schemaCheck(isExportIdentifier(name), reserved(name)
+    require(isExportIdentifier(name), Failure.configuration, reserved(name)
             ? "Reserved Luau keyword" : "Invalid export name");
 }
 
+/// Shape of an `ApiType`.
 enum TypeKind
 {
     pack,
@@ -227,9 +240,13 @@ enum TypeKind
 struct ApiType
 {
     TypeKind kind;
+    /// Name of the type, or the text of a singleton.
     string name;
+    /// Arguments in the order of the Luau syntax: elements, key and value, or parameters and result.
     ApiType[] children;
+    /// Members of a record.
     ApiField[] fields;
+    /// A constraint that Luau types cannot express, for the reference.
     string refinement;
     bool readOnlyIndexer;
 
@@ -243,16 +260,19 @@ struct ApiType
             child.freezeCopies();
     }
 
+    /// A registered class, value or enum.
     static ApiType named(string name)
     {
         return ApiType(TypeKind.named, name);
     }
 
+    /// A string literal type.
     static ApiType literal(string value)
     {
         return ApiType(TypeKind.singleton, value);
     }
 
+    /// A closed table type.
     static ApiType record(ApiField[] fields)
     {
         ApiType result;
@@ -263,7 +283,7 @@ struct ApiType
 
     private ApiType snapshot(uint depth = 0)
     {
-        schemaCheck(depth < 48, "Schema nesting limit");
+        require(depth < 48, Failure.configuration, "Schema nesting limit");
         ApiType copy = this;
         copy.children = children.dup;
         foreach (ref item; copy.children)
@@ -274,6 +294,7 @@ struct ApiType
         return copy;
     }
 
+    /// The Luau spelling.
     string render() const
     {
         import std.array : appender;
@@ -362,6 +383,7 @@ struct ApiType
     }
 }
 
+/// One member of a record type.
 struct ApiField
 {
     string name;
@@ -384,6 +406,7 @@ package(meykolau) template codecWire(T)
         enum codecWire = false;
 }
 
+/// The Luau type that a D type maps to.
 ApiType apiType(T, bool wholeResult = true)()
 {
     static if (hasUDA!(T, ResultTransfer))
@@ -441,12 +464,14 @@ ApiType apiType(T, bool wholeResult = true)()
     }
     else static if (is(T == R!k, alias R, int k))
     {
-        static if (k == 10)
+        static if (k == Tag.buffer)
             return ApiType(TypeKind.primitive, "buffer");
-        else static if (k == 9)
+        else static if (k == Tag.thread)
             return ApiType(TypeKind.primitive, "thread");
         else
-            static assert(false, "Reference needs an explicit schema");
+            static assert(false, T.stringof ~ " does not say what scripts may pass or expect. Use a D"
+                    ~ " delegate, an array, an associative array or a @ScriptRecord, or describe the type"
+                    ~ " in a Declaration for registerManual");
     }
     else static if (isNumeric!T && !is(T == real))
         return ApiType(TypeKind.primitive, "number", null, null, isIntegral!T
@@ -476,14 +501,23 @@ package(meykolau) struct ResultTransfer
 {
 }
 
+/// One parameter of a declaration.
 struct Parameter
 {
     string name;
     ApiType type;
     bool optional;
+    /// Luau spelling of the default, for the reference.
     string defaultLiteral;
+
+    /// `name: type`, with the marker that lets a caller omit the argument.
+    package(meykolau) string render() const
+    {
+        return name ~ ": " ~ type.render() ~ (optional && type.kind != TypeKind.optional ? "?" : "");
+    }
 }
 
+/// Role of a declaration.
 enum MemberKind
 {
     constant,
@@ -498,15 +532,19 @@ enum MemberKind
     namespace
 }
 
+/// One global, member or function of the script API.
 struct Declaration
 {
     string name;
+    /// The type of a value, or the result of a function. Several results form a pack.
     ApiType type;
     string description, capability;
     MemberKind kind;
+    /// Class that introduced a member.
     string declaredBy;
     bool writable;
 
+    /// Whether this declares a function.
     @property bool callable() const
     {
         return kind == MemberKind.function_ || kind == MemberKind.method
@@ -525,16 +563,20 @@ struct Declaration
         }
     }
 
+    /// The call waits for an external result.
     bool suspends;
     Parameter[] parameters;
+    /// Alternatives with the same name. Then the fields above describe the first one.
     Declaration[] overloads;
+    /// Type accepted by the setter, when it differs from the getter.
     Nullable!ApiType writeType;
+    /// Allowed inside a decision. See `Query`.
     bool query;
 
-    // Own all mutable arrays supplied by a manual declaration's caller.
+    /// An independent copy, so later edits by the caller have no effect.
     Declaration snapshot(uint depth = 0)
     {
-        schemaCheck(depth < 8, "Nested overload limit");
+        require(depth < 8, Failure.configuration, "Nested overload limit");
         Declaration copy = this;
         copy.type = type.snapshot();
         if (!writeType.isNull)
@@ -548,6 +590,7 @@ struct Declaration
         return copy;
     }
 
+    /// The declaration as a value of a table.
     ApiType asType()
     {
         if (!callable)
@@ -567,6 +610,7 @@ struct Declaration
         ]);
     }
 
+    /// The Luau function type, with `self` first if there is a receiver.
     string signature(string receiver = "") const
     {
         if (overloads.length)
@@ -580,8 +624,7 @@ struct Declaration
         if (receiver.length)
             parts ~= "self: " ~ receiver;
         foreach (p; parameters)
-            parts ~= p.name ~ ": " ~ p.type.render() ~ (p.optional
-                    && p.type.kind != TypeKind.optional ? "?" : "");
+            parts ~= p.render();
         return "(" ~ parts.join(", ") ~ ") -> " ~ type.render();
     }
 }
@@ -594,8 +637,7 @@ package(meykolau) Declaration describe(alias symbol)()
     d.name = publicName!symbol;
     static if (hasUDA!(symbol, Description))
         d.description = getUDAs!(symbol, Description)[0].text;
-    static if (hasUDA!(symbol, Capability))
-        d.capability = getUDAs!(symbol, Capability)[0].name;
+    d.capability = requiredCapability!symbol;
     static if (isSomeFunction!symbol)
     {
         d.type = apiType!(ReturnType!symbol)();
@@ -616,11 +658,12 @@ package(meykolau) Declaration describe(alias symbol)()
                         parameter.defaultLiteral = ApiType.literal(value.to!string).render();
                     else static if (is(T == string))
                         parameter.defaultLiteral = ApiType.literal(value).render();
-                    else static if (isIntegral!T || isFloatingPoint!T || is(T == bool))
+                    else static if (is(T == bool))
+                        parameter.defaultLiteral = value.to!string;
+                    else static if (isIntegral!T || isFloatingPoint!T)
                     {
-                        static if (isIntegral!T && !is(T == bool))
-                            static assert(value >= -9007199254740991.0
-                                    && value <= 9007199254740991.0,
+                        static if (isIntegral!T)
+                            static assert(value >= -safeInteger && value <= safeInteger,
                                     "Default outside safe integer range");
                         static if (isFloatingPoint!T)
                         {
@@ -628,7 +671,7 @@ package(meykolau) Declaration describe(alias symbol)()
 
                             static assert(isFinite(value), "Expected finite default");
                         }
-                        parameter.defaultLiteral = value.to!string;
+                        parameter.defaultLiteral = numberText(value);
                     }
                     else
                         static assert(false,
@@ -654,23 +697,23 @@ package(meykolau) template shape(T)
     static if (is(T == Nullable!U, U))
         enum shape = .shape!U;
     else static if (isDelegate!T)
-        enum shape = 7;
+        enum shape = Tag.function_;
     else static if (is(T == bool))
-        enum shape = 1;
+        enum shape = Tag.boolean;
     else static if (is(T == string) || is(T == ByteString) || is(T == enum))
-        enum shape = 5;
+        enum shape = Tag.string;
     else static if (isNumeric!T)
-        enum shape = 3;
+        enum shape = Tag.number;
     else static if (is(T == class) || hasUDA!(T, ScriptValue))
-        enum shape = 8;
+        enum shape = Tag.userdata;
     else static if (isArray!T || isAssociativeArray!T || hasUDA!(T, ScriptRecord))
-        enum shape = 6;
+        enum shape = Tag.table;
     else static if (is(T == R!k, alias R, int k))
         enum shape = k;
     else static if (hasUDA!(T, ScriptCodec))
         enum shape = .shape!(getUDAs!(T, ScriptCodec)[0].codec.Wire);
     else
-        enum shape = 4;
+        enum shape = Tag.vector;
 }
 
 private template nullable(T)
@@ -826,6 +869,7 @@ package(meykolau) template exportName(alias fn)
         enum exportName = publicName!fn;
 }
 
+/// A registered class or value.
 struct ClassSchema
 {
     string name, base;
@@ -925,6 +969,7 @@ struct ApiRegistry
 {
     package(meykolau) bool events;
     private bool[string] capabilities;
+    /// Describe the API of a VM with these capabilities.
     this(string[] capabilities)
     {
         foreach (name; capabilities)
@@ -946,13 +991,15 @@ struct ApiRegistry
         return permits(requiredCapability!T);
     }
 
+    /// Add `task` and the signal types.
     void includeRuntime()
     {
         add(Declaration("task", ApiType.named("TaskLibrary")));
         events = true;
     }
 
-    void registerAsync(alias fn)(string name)
+    /// Describe an asynchronous function. See `Runtime.registerAsync`.
+    void registerAsync(alias fn)(string name = publicName!fn)
     {
         alias Args = Parameters!fn;
         static assert(Args.length > 0 && hasUDA!(Args[0], AsyncBinding),
@@ -976,12 +1023,13 @@ struct ApiRegistry
     private TypeInfo[string] nativeTypes;
     private Declaration[string] globals;
     private string[][string] enums;
+    /// Describe an enum.
     void register(T)() if (is(T == enum))
     {
         if (!permitsType!T())
             return;
-        if (publicName!T in enums || publicName!T in classes)
-            throw new LuauException(Failure.configuration, "Duplicate enum");
+        require(publicName!T !in enums && publicName!T !in classes,
+                Failure.configuration, "Duplicate enum");
         static foreach (i, value; EnumMembers!T)
             static foreach (other; EnumMembers!T[0 .. i])
                 static assert(value != other, "Enum aliases need an explicit codec");
@@ -993,23 +1041,23 @@ struct ApiRegistry
 
     package(meykolau) void addModule(string id, Declaration[] members)
     {
-        if (id in modules)
-            throw new LuauException(Failure.configuration, "Duplicate module");
+        require(id !in modules, Failure.configuration, "Duplicate module");
         members.sort!((a, b) => a.name < b.name);
         foreach (i, member; members)
         {
             identifier(member.name);
             if (i)
-                schemaCheck(member.name != members[i - 1].name, "Duplicate native export");
+                require(member.name != members[i - 1].name,
+                        Failure.configuration, "Duplicate native export");
         }
         modules[id] = members;
     }
 
+    /// See `VM.moduleStub`.
     string moduleStub(string id) const
     {
         validate();
-        if (id !in modules)
-            throw new LuauException(Failure.configuration, "Unknown native module");
+        require((id in modules) !is null, Failure.configuration, "Unknown native module");
         string text = analysisHeader ~ "return (nil :: unknown) :: {\n";
         foreach (d; modules[id])
             text ~= "    read " ~ d.name ~ ": " ~ (d.callable
@@ -1017,6 +1065,7 @@ struct ApiRegistry
         return text ~ "}\n";
     }
 
+    /// Describe a class or value.
     void register(T)() if (!is(T == enum))
     {
         import std.algorithm : filter;
@@ -1035,13 +1084,13 @@ struct ApiRegistry
         Declaration[] members;
         static if (is(T == enum))
         {
-            schemaCheck((publicName!T in enums) !is null, "Unregistered enum");
+            require((publicName!T in enums) !is null, Failure.configuration, "Unregistered enum");
             foreach (label; enums[publicName!T])
                 members ~= Declaration(label, ApiType.literal(label));
         }
         else
         {
-            schemaCheck((publicName!T in classes) !is null, "Unregistered type");
+            require((publicName!T in classes) !is null, Failure.configuration, "Unregistered type");
             static foreach (key; __traits(derivedMembers, T))
             {
                 {
@@ -1075,7 +1124,8 @@ struct ApiRegistry
                             if (d.kind == MemberKind.constructor)
                                 classes[publicName!T].constructible = true;
                             foreach (member; members)
-                                schemaCheck(member.name != d.name, "Duplicate namespace member");
+                                require(member.name != d.name, Failure.configuration,
+                                        "Duplicate namespace member");
                             members ~= d;
                         }
                     }
@@ -1093,7 +1143,8 @@ struct ApiRegistry
         return ApiType.record(fields);
     }
 
-    void exportType(T)(string name)
+    /// Describe a type namespace. See `VM.exportType`.
+    void exportType(T)(string name = publicName!T)
     {
         identifier(name);
         if (!permitsType!T())
@@ -1149,8 +1200,8 @@ struct ApiRegistry
                                 sink.namespace!symbol(key);
                             else if (key !in nativeTypes)
                                 register!symbol();
-                            schemaCheck(nativeTypes[key] is typeid(symbol),
-                                    "Conflicting native type name");
+                            require(nativeTypes[key] is typeid(symbol),
+                                    Failure.configuration, "Conflicting native type name");
                             // A re-export keeps a deterministic primary module even if registered first.
                             if (key !in typeModules || id < typeModules[key])
                                 typeModules[key] = id;
@@ -1172,21 +1223,23 @@ struct ApiRegistry
         addModule(id, members);
     }
 
+    /// Describe an operator. See `VM.registerOperator`.
     void registerOperator(T, alias fn)(string name)
     {
         static assert(hasUDA!(T, ScriptValue) && Parameters!fn.length == 2
                 && is(Parameters!fn[0] == T) && is(Parameters!fn[1] == T),
                 "Expected a binary ScriptValue adapter");
-        schemaCheck(["__add", "__sub", "__mul", "__div", "__eq", "__lt",
-            "__le"].canFind(name), "Unsupported value operator");
+        require(["__add", "__sub", "__mul", "__div", "__eq", "__lt",
+            "__le"].canFind(name), Failure.configuration, "Unsupported value operator");
         if (["__eq", "__lt", "__le"].canFind(name))
-            schemaCheck(is(ReturnType!fn == bool), "Comparison must return bool");
+            require(is(ReturnType!fn == bool), Failure.configuration,
+                    "Comparison must return bool");
         if (!permits(requiredCapability!fn))
             return;
         auto type = publicName!T in classes;
-        schemaCheck(type !is null, "Unregistered value");
+        require(type !is null, Failure.configuration, "Unregistered value");
         foreach (op; type.operators)
-            schemaCheck(op.name != name, "Duplicate operator");
+            require(op.name != name, Failure.configuration, "Duplicate operator");
         auto d = describe!fn();
         d.name = name;
         d.classify(MemberKind.operator, publicName!T);
@@ -1194,7 +1247,8 @@ struct ApiRegistry
         type.operators.sort!((a, b) => a.name < b.name);
     }
 
-    void registerFunction(alias fn)(string name)
+    /// Describe a function. See `VM.registerFunction`.
+    void registerFunction(alias fn)(string name = publicName!(FreeFunctions!fn[0]))
     {
         alias group = FreeFunctions!fn;
         if (!permits(requiredCapability!(group[0])))
@@ -1204,6 +1258,7 @@ struct ApiRegistry
         add(decl);
     }
 
+    /// Describe a manual binding. See `VM.registerManual`.
     void registerManual(Declaration contract)
     {
         validateManual(contract);
@@ -1211,6 +1266,7 @@ struct ApiRegistry
             add(contract.snapshot());
     }
 
+    /// Describe a global value.
     void global(T)(string name)
     {
         auto type = apiType!T();
@@ -1220,15 +1276,15 @@ struct ApiRegistry
 
     package(meykolau) void namespace(string name, Declaration[] members)
     {
-        if (name in globals || name in namespaces)
-            throw new LuauException(Failure.configuration, "Duplicate namespace");
+        require(name !in globals && name !in namespaces, Failure.configuration,
+                "Duplicate namespace");
         namespaces[name] = members;
     }
 
     package(meykolau) void add(Declaration d)
     {
-        if (d.name in globals || d.name in namespaces)
-            throw new LuauException(Failure.configuration, "Duplicate declaration");
+        require(d.name !in globals && d.name !in namespaces,
+                Failure.configuration, "Duplicate declaration");
         globals[d.name] = d;
     }
 
@@ -1239,8 +1295,8 @@ struct ApiRegistry
 
     package(meykolau) void add(ClassSchema d)
     {
-        if (d.name in classes || d.name in enums || d.name in globals)
-            throw new LuauException(Failure.configuration, "Duplicate type name");
+        require(d.name !in classes && d.name !in enums && d.name !in globals,
+                Failure.configuration, "Duplicate type name");
         classes[d.name] = d;
     }
 
@@ -1248,55 +1304,60 @@ struct ApiRegistry
     {
         void inspectType(const ApiType t, uint depth)
         {
-            schemaCheck(depth < 48, "Schema nesting limit");
+            require(depth < 48, Failure.configuration, "Schema nesting limit");
             auto arity = t.children.length;
             final switch (t.kind)
             {
             case TypeKind.named:
-                schemaCheck(t.name in classes || t.name in enums || (events
+                require(t.name in classes || t.name in enums || (events
                         && [
                             "TaskLibrary", "Task", "Connection", "SignalLibrary"
-                ].canFind(t.name)), "Unregistered signature type " ~ t.name);
+                ].canFind(t.name)), Failure.configuration, "Unregistered signature type " ~ t.name);
                 goto case TypeKind.singleton;
             case TypeKind.primitive:
-                schemaCheck([
+                require([
                     "boolean", "number", "string", "buffer", "thread",
                     "vector", "nil", "unknown", "never"
-                ].canFind(t.name), "Unknown primitive type");
+                ].canFind(t.name), Failure.configuration, "Unknown primitive type");
                 goto case TypeKind.singleton;
             case TypeKind.singleton:
-                schemaCheck(arity == 0 && !t.fields.length,
-                        "Unexpected type arguments");
+                require(arity == 0 && !t.fields.length,
+                        Failure.configuration, "Unexpected type arguments");
                 break;
             case TypeKind.optional:
             case TypeKind.array:
-                schemaCheck(arity == 1,
-                        "Type needs one argument");
+                require(arity == 1,
+                        Failure.configuration, "Type needs one argument");
                 break;
             case TypeKind.functionType:
-                schemaCheck(arity == 2
-                        && t.children[0].kind == TypeKind.pack, "Expected function parameter pack");
+                require(arity == 2 && t.children[0].kind == TypeKind.pack,
+                        Failure.configuration, "Expected function parameter pack");
                 break;
             case TypeKind.map:
-                schemaCheck(arity == 2, "Expected map key and value");
+                require(arity == 2, Failure.configuration,
+                        "Expected map key and value");
                 break;
             case TypeKind.generic:
-                schemaCheck(events && ["Signal",
-                    "SignalSource"].canFind(t.name), "Unknown generic type");
+                require(events && ["Signal",
+                    "SignalSource"].canFind(t.name), Failure.configuration,
+                        "Unknown generic type");
                 break;
             case TypeKind.unionType:
             case TypeKind.intersection:
-                schemaCheck(arity >= 2, "Expected at least two alternatives");
+                require(arity >= 2,
+                        Failure.configuration, "Expected at least two alternatives");
                 break;
             case TypeKind.pack:
                 break;
             case TypeKind.record:
-                schemaCheck(!arity, "Unexpected record type arguments");
+                require(!arity, Failure.configuration,
+                        "Unexpected record type arguments");
                 foreach (i, ref field; t.fields)
                 {
                     identifier(field.name);
                     foreach (ref previous; t.fields[0 .. i])
-                        schemaCheck(previous.name != field.name, "Duplicate record field");
+                        require(previous.name != field.name,
+                                Failure.configuration, "Duplicate record field");
                     inspectType(field.type, depth + 1);
                 }
                 break;
@@ -1307,13 +1368,13 @@ struct ApiRegistry
 
         void inspect(const Declaration d, uint depth)
         {
-            schemaCheck(depth < 8, "Nested overload limit");
+            require(depth < 8, Failure.configuration, "Nested overload limit");
             identifier(d.name);
             inspectType(d.type, 0);
             if (!d.writeType.isNull)
             {
-                schemaCheck(d.kind == MemberKind.property && d.writable,
-                        "Unexpected separate setter type");
+                require(d.kind == MemberKind.property && d.writable,
+                        Failure.configuration, "Unexpected separate setter type");
                 inspectType(d.writeType.get, 0);
             }
             foreach (ref p; d.parameters)
@@ -1345,6 +1406,7 @@ struct ApiRegistry
                 inspect(d, 0);
     }
 
+    /// See `VM.definitions`.
     string definitions() const
     {
         validate();
@@ -1377,7 +1439,7 @@ struct ApiRegistry
         {
             if (key in emitted)
                 return;
-            schemaCheck(key !in visiting, "Cyclic class hierarchy");
+            require(key !in visiting, Failure.configuration, "Cyclic class hierarchy");
             visiting[key] = true;
             auto base = classes[key].base;
             if (base.length)
@@ -1395,10 +1457,9 @@ struct ApiRegistry
                     {
                         string[] args = ["self"];
                         foreach (p; alt.parameters)
-                            args ~= p.name ~ ": " ~ p.type.render() ~ (p.optional
-                                    && p.type.kind != TypeKind.optional ? "?" : "");
-                        text ~= "    function " ~ m.name ~ "(" ~ args.join(", ")
-                            ~ "): " ~ alt.type.render() ~ "\n";
+                            args ~= p.render();
+                        text ~= "    function " ~ m.name ~ "(" ~ args.join(
+                                ", ") ~ "): " ~ alt.type.render() ~ "\n";
                     }
                     continue;
                 }
@@ -1439,11 +1500,12 @@ struct ApiRegistry
         return text;
     }
 
+    /// See `VM.dumpApi`.
     string json() const
     {
-        validate();
-        import std.json : JSONValue;
         import std.conv : to;
+
+        validate();
 
         JSONValue entry(const Declaration d, string owner)
         {
@@ -1571,6 +1633,7 @@ struct ApiRegistry
         return docs.toPrettyString();
     }
 
+    /// See `VM.reference`.
     string markdown() const
     {
         import std.conv : to;
@@ -1643,14 +1706,13 @@ struct ApiRegistry
         }
         return text;
     }
-
 }
 
 package(meykolau) void validateManual(ref Declaration contract)
 {
-    schemaCheck(contract.callable, "Expected callable manual contract");
+    require(contract.callable, Failure.configuration, "Expected callable manual contract");
     foreach (ref variant; contract.overloads)
-        schemaCheck(variant.callable && !variant.overloads.length && (!variant.capability.length
-                || variant.capability == contract.capability),
+        require(variant.callable && !variant.overloads.length && (!variant.capability.length
+                || variant.capability == contract.capability), Failure.configuration,
                 "Manual alternatives must inherit the group capability");
 }

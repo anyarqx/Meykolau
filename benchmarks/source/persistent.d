@@ -50,7 +50,7 @@ void persistent()
     scope (exit)
         rt.close();
     rt.vm.register!Meter();
-    rt.registerAsync!reply("reply");
+    rt.registerAsync!reply();
     auto roots = rt.vm.referenceCount;
     sample("idle-step", 1000, {
         foreach (i; 0 .. 1000)
@@ -115,7 +115,7 @@ void persistent()
         }, "yielding");
         foreach (i; 0 .. 3)
             rt.step(0, 128);
-        enforce(job.status == TaskStatus.completed, job.diagnostic);
+        enforce(job.status == TaskStatus.completed, job.diagnostic.message);
     });
     sample("context-objects", 256, {
         auto objects = rt.vm.objectScope();

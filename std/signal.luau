@@ -24,6 +24,15 @@ return function(driver, subscribe, unsubscribe, admit, waitSignal, arm, closeWai
 		prev: Listener<T...>?,
 		next: Listener<T...>?,
 	}
+	-- Identities grow, so this is the order of arrival.
+	local function arrivals(waiters: { [number]: boolean }): { number }
+		local ids = {}
+		for id in waiters do
+			table.insert(ids, id)
+		end
+		table.sort(ids)
+		return ids
+	end
 	local function create<T...>(): (SignalSource<T...>, () -> boolean)
 		local first: Listener<T...>? = nil
 		local last: Listener<T...>? = nil
@@ -155,12 +164,7 @@ return function(driver, subscribe, unsubscribe, admit, waitSignal, arm, closeWai
 					)
 				end
 			end
-			local pending = {}
-			for id in waiters do
-				table.insert(pending, id)
-			end
-			table.sort(pending)
-			admit(jobs, ids, pending, args)
+			admit(jobs, ids, arrivals(waiters), args)
 			table.clear(waiters)
 			for _, item in reserved do
 				item.reserved = true
@@ -171,12 +175,7 @@ return function(driver, subscribe, unsubscribe, admit, waitSignal, arm, closeWai
 			if closed then
 				return
 			end
-			local pending = {}
-			for id in waiters do
-				table.insert(pending, id)
-			end
-			table.sort(pending)
-			for _, id in pending do
+			for _, id in arrivals(waiters) do
 				closeWait(id)
 			end
 			table.clear(waiters)

@@ -16,7 +16,7 @@ void main(string[] args)
     scope (exit)
         vm.close();
     vm.registerDelegate("allocateBytes", (uint size) => transfer(vm.newBuffer(size)));
-    vm.registerFunction!invert("invert");
+    vm.registerFunction!invert();
     if (args.length == 2 && args[1] == "definitions")
     {
         import std.stdio : write;

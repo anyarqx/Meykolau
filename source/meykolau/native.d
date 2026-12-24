@@ -2,32 +2,73 @@ module meykolau.native;
 
 package(meykolau):
 struct State;
-alias CancelCheck = extern (C) int function(void*) nothrow @nogc;
 alias Entry = extern (C) int function(void*, State*, char*, size_t) nothrow;
+
+/// Value tags of the pinned Luau revision.
+enum Tag : int
+{
+    nil = 0,
+    boolean = 1,
+    number = 3,
+    vector = 4,
+    string = 5,
+    table = 6,
+    function_ = 7,
+    userdata = 8,
+    thread = 9,
+    buffer = 10
+}
+
 enum OpCode : int
 {
-    seal = 0,
-    load = 1,
-    pushString = 2,
-    retain = 3,
-    setGlobal = 5,
-    getGlobal = 6,
-    newTable = 7,
-    rawGet = 8,
-    rawSet = 9,
-    newBuffer = 10,
-    closure = 11,
-    hostObject = 12,
-    next = 13,
-    collect = 14,
-    scriptObject = 15,
-    freeze = 16,
-    copyValue = 17,
-    threadError = 18,
-    weakKeys = 19,
-    tableMeta = 20,
-    boundedCount = 21,
-    retireThread = 22,
+    seal,
+    load,
+    pushString,
+    retain,
+    setGlobal,
+    getGlobal,
+    newTable,
+    rawGet,
+    rawSet,
+    newBuffer,
+    closure,
+    hostObject,
+    collect,
+    scriptObject,
+    freeze,
+    copyValue,
+    threadError,
+    weakKeys,
+    tableMeta,
+    boundedCount,
+    retireThread
+}
+
+/// States of a cancellation token.
+enum TokenState : uint
+{
+    live,
+    requested,
+    retired
+}
+
+/// Failures reported by `mx_op` and `mx_call`.
+enum Status : int
+{
+    timeout = -2,
+    cancelled = -1,
+    outOfMemory = 4
+}
+
+/// Results of `mx_compile`.
+enum CompileStatus : int
+{
+    compiled,
+    /// The output is a diagnostic.
+    rejected,
+    outOfMemory,
+    /// The compiler broke its contract.
+    failed
 }
 
 struct Operation
@@ -37,27 +78,39 @@ struct Operation
     const(char)* name;
     void* context;
     Entry entry;
+    /// Object or callback identity, or the time limit of a load in nanoseconds. Registry
+    /// references and type slots use `slot`.
+    long id;
     OpCode code;
     int slot;
-    int category;
-    char[256] error;
+}
+
+/// Storage of a token that any thread can change. Only the bridge reads and writes it.
+struct Token
+{
+    private uint state;
 }
 
 extern (C) nothrow @nogc
 {
-    void mx_cancellation(State*, CancelCheck, void*, void*);
+    void mx_token_init(Token*);
+    int mx_token_settle(Token*, TokenState);
+    int mx_token_requested(const(Token)*);
+    void mx_cancellation(State*, const(Token)*, const(Token)*);
     State* mx_open(size_t, size_t);
     void mx_close(State*);
     int mx_op(State*, Operation*, int);
-    int mx_call(State*, Operation*, int, long, char*, size_t, char*, size_t);
+    int mx_call(State*, int, long, char*, size_t, char*, size_t);
+    const(char)* mx_failure(State*, int*);
     void mx_failure_site(State*, const(char)*, size_t, const(char)*, size_t);
     const(char)* mx_caller(State*);
-    int mx_release(State*, int*, size_t*);
+    int mx_release(State*, long*, size_t*);
     int mx_copyvalue(State*, int, int, void*, size_t);
-    int mx_object(State*, int);
+    long mx_object(State*, int);
     void mx_getref(State*, int);
-    int mx_compile(const(char)*, size_t, int, char**, size_t*);
+    CompileStatus mx_compile(const(char)*, size_t, int, char**, size_t*);
     void mx_free(void*);
+    size_t mx_number(double, char*, size_t);
     const(char)* mx_revision();
     size_t mx_layout(uint);
     size_t mx_current(State*);
@@ -68,8 +121,9 @@ extern (C) nothrow @nogc
     void lua_settop(State*, int);
     int lua_checkstack(State*, int);
     int lua_objlen(State*, int);
+    int lua_rawiter(State*, int, int);
     void lua_insert(State*, int);
-    int lua_type(State*, int);
+    Tag lua_type(State*, int);
     const(void)* lua_topointer(State*, int);
     int lua_toboolean(State*, int);
     double lua_tonumberx(State*, int, int*);
@@ -84,27 +138,42 @@ extern (C) nothrow @nogc
     int lua_unref(State*, int);
 }
 
-bool compatible()
+/// The spelling of `tostring` in Luau: the fewest digits that read back as the same number.
+/// Phobos parses with the precision of `real`, which does not exceed `double` on Windows.
+string numberText(double value) nothrow
 {
-    import std.string : fromStringz;
+    char[48] text = void;
+    return text[0 .. mx_number(value, text.ptr, text.length)].idup;
+}
 
-    if (fromStringz(mx_revision()).length != 64)
-        return false;
-    immutable size_t[] layout = [
-        Operation.sizeof, Operation.alignof, Operation.data.offsetof,
-        Operation.size.offsetof, Operation.name.offsetof,
-        Operation.context.offsetof, Operation.entry.offsetof,
-        Operation.code.offsetof, Operation.slot.offsetof,
-        Operation.category.offsetof, Operation.error.offsetof, double.sizeof,
-        (void*).sizeof, 3, float.sizeof, 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 4, 1
-    ];
-    foreach (i, expected; layout)
-        if (mx_layout(cast(uint) i) != expected)
-            return false;
+private size_t[] sharedLayout() @safe pure nothrow
+{
     import std.traits : EnumMembers;
 
-    static foreach (i, op; EnumMembers!OpCode)
-        if (mx_layout(cast(uint)(layout.length + i)) != cast(size_t) op)
+    size_t[] values = [Operation.sizeof, Operation.alignof];
+    static foreach (field; Operation.tupleof)
+        values ~= field.offsetof;
+    values ~= [double.sizeof, (void*).sizeof, 3, float.sizeof];
+    static foreach (tag; EnumMembers!Tag)
+        values ~= tag;
+    values ~= [
+        Status.outOfMemory, 1, Status.timeout, Status.cancelled,
+        CompileStatus.rejected, CompileStatus.outOfMemory, CompileStatus.failed,
+        Token.sizeof, Token.alignof, TokenState.requested
+    ];
+    static foreach (code; EnumMembers!OpCode)
+        values ~= code;
+    return values;
+}
+
+/// Compare the records and the constants that D assumes with the linked bridge.
+bool compatible() nothrow @nogc
+{
+    import core.stdc.string : strlen;
+
+    static immutable expected = sharedLayout();
+    foreach (i, value; expected)
+        if (mx_layout(cast(uint) i) != value)
             return false;
-    return true;
+    return mx_layout(cast(uint) expected.length) == size_t.max && strlen(mx_revision()) == 64;
 }

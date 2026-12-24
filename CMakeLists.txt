@@ -33,6 +33,8 @@ add_executable(allocator_test EXCLUDE_FROM_ALL tests/allocator.cpp)
 target_link_libraries(allocator_test PRIVATE Luau.VM Luau.Compiler)
 
 foreach(target meyko_bridge allocator_test)
+    # lnumutils.h declares the number formatting of `tostring`, which has no public entry point.
+    target_include_directories(${target} PRIVATE "${source}/VM/src")
     if(WIN32)
         target_link_libraries(${target} PRIVATE bcrypt)
     endif()

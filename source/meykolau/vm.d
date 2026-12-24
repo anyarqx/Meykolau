@@ -3,8 +3,9 @@ module meykolau.vm;
 import meykolau.native;
 import meykolau.compiler;
 import meykolau.schema;
+import meykolau.limits : Meter, Rate;
 import core.memory : GC;
-import core.time : MonoTime;
+import core.time : Duration, MonoTime, msecs;
 import core.thread : NativeThread = Thread;
 import core.stdc.stdlib : abort;
 import std.algorithm : min, canFind;
@@ -16,12 +17,15 @@ import std.meta : AliasSeq;
 
 import std.sumtype : SumType, match;
 
-alias OpaqueUserdata = Ref!8;
+/// A userdata handle whose native type the host has not checked.
+alias OpaqueUserdata = Ref!(Tag.userdata);
+/// Any Luau value. References inside it are owned handles.
 alias Value = SumType!(typeof(null), bool, double, ByteString, Vector, Table,
         Function, OpaqueUserdata, Thread, Buffer);
 
 public import meykolau.schema : Vector, ByteString;
 
+/// Several results of one call, as in `fn.call!(Returns!(bool, string))()`.
 alias Returns(T...) = Tuple!T;
 /// Transfer all independent retentions in a single callback result to its destination.
 @ResultTransfer struct Transferred(T)
@@ -31,6 +35,7 @@ alias Returns(T...) = Tuple!T;
     T value;
 }
 
+/// Return fresh handles from a callback without keeping a retention in D.
 Transferred!T transfer(T)(T value)
 {
     return Transferred!T(value);
@@ -39,15 +44,21 @@ Transferred!T transfer(T)(T value)
 /// A script-owned representation may supply stable, VM-local keys and sealed logical subtypes.
 interface NominalObject
 {
+    /// The only VM that can publish this object.
     VM bindingVM();
+    /// Unique among the live objects of its D class in that VM.
     ulong bindingKey() const nothrow @nogc;
+    /// Name of a shape registered with `VM.registerShape`.
     string bindingType();
 }
 
+/// A declaration together with the code that reads its arguments and appends its results.
 struct ManualBinding
 {
     Declaration declaration;
+    /// The call, or the getter of a property.
     void delegate(CallContext) invoke;
+    /// The setter of a writable property.
     void delegate(CallContext) write;
     /// A resolver returns a VM-local function. After its Luau call returns, this
     /// adapter validates the live receiver and publishes the declared results.
@@ -68,6 +79,7 @@ private struct BoundShape
     BoundMember[string] members;
 }
 
+/// One raw entry of `Table.snapshot`. The holder releases it.
 struct TableEntry
 {
     Value key, value;
@@ -82,7 +94,6 @@ struct TableEntry
 final class WakeSignal
 {
     import core.sync.event : Event;
-    import core.time : Duration;
 
     private Event event;
     this()
@@ -96,6 +107,7 @@ final class WakeSignal
         event.setIfInitialized();
     }
 
+    /// Sleep until a notification or the timeout, and report whether one arrived.
     bool wait(Duration timeout)
     {
         require(timeout >= Duration.zero, Failure.argument, "Negative wake timeout");
@@ -106,93 +118,168 @@ final class WakeSignal
 /// Independently owned, one-way cancellation request. Safe to signal from a worker.
 final class Cancellation
 {
-    private shared uint flag, retired;
-    package(meykolau) WakeSignal wake;
+    private Token state;
+    private CancellationQueue queue;
+    private Cancellation next;
+    /// Identity of the task that the queue consumer must retire. Zero stands for the VM.
+    package(meykolau) long task;
 
-    package(meykolau) void detach() nothrow @nogc
-    {
-        import core.atomic : atomicStore;
-
-        atomicStore(retired, 1u);
-    }
-
-    private Cancellation notification;
-
+    /// Create a token without a scheduler. The host polls it.
     this()
     {
+        // The bridge knows the state by its address.
+        GC.setAttr(cast(void*) this, GC.BlkAttr.NO_MOVE);
+        mx_token_init(&state);
     }
 
-    package(meykolau) this(Cancellation notification)
+    package(meykolau) this(CancellationQueue queue, long task)
     {
-        this.notification = notification;
+        this();
+        this.queue = queue;
+        this.task = task;
     }
 
-    package(meykolau) bool takeNotice() nothrow @nogc
+    /// Deliver requests to a scheduler from now on.
+    package(meykolau) void attach(CancellationQueue target) nothrow @nogc
     {
-        import core.atomic : atomicExchange;
-
-        return atomicExchange(&flag, 0u) != 0;
+        queue = target;
     }
 
+    /// Ignore every later request. An earlier one stays visible.
+    package(meykolau) void retire() nothrow @nogc
+    {
+        mx_token_settle(&state, TokenState.retired);
+    }
+
+    /// Record the request without a delivery. The caller retires the owner itself.
+    package(meykolau) bool mark() nothrow @nogc
+    {
+        return mx_token_settle(&state, TokenState.requested) != 0;
+    }
+
+    /// Ask for cancellation. It can be called from any thread, any number of times. A request that
+    /// comes after the end of its task has no effect.
     void request() nothrow @nogc
     {
-        import core.atomic : atomicLoad, atomicExchange;
-
-        if (atomicLoad(retired) || atomicExchange(&flag, 1u))
-            return;
-        auto target = notification ? notification : this;
-        if (notification && atomicExchange(&target.flag, 1u))
-            return;
-        if (target.wake && !atomicLoad(target.retired))
-            target.wake.notify();
+        if (mark && queue)
+            queue.push(this);
     }
 
+    /// Whether a request came in time.
     bool requested() nothrow @nogc
     {
-        import core.atomic : atomicLoad;
-
-        return atomicLoad(flag) != 0;
+        return mx_token_requested(&state) != 0;
     }
 }
 
-private extern (C) int checkCancellation(void* data) nothrow @nogc
+/// Cancellation requests from any thread for the owner of a scheduler, in no particular order.
+///
+/// Producers push onto a lock-free stack and the owner detaches the whole stack at once.
+/// A token enters at most once in its life. Its own link is therefore enough storage, and
+/// a compare-and-swap can never mistake a returning token for an unchanged head. The link
+/// belongs to the producer until the swap publishes it and to the owner from then on.
+package(meykolau) final class CancellationQueue
 {
-    return (cast(Cancellation) data).requested;
+    import core.atomic : atomicExchange, atomicLoad, cas;
+
+    private shared(Cancellation) head;
+    private WakeSignal wake;
+
+    this(WakeSignal wake)
+    {
+        this.wake = wake;
+    }
+
+    private void push(Cancellation token) nothrow @nogc
+    {
+        shared(Cancellation) newest;
+        do
+        {
+            newest = atomicLoad(head);
+            token.next = cast(Cancellation) newest;
+        }
+        while (!cas(&head, newest, cast(shared) token));
+        if (wake)
+            wake.notify();
+    }
+
+    bool empty() nothrow @nogc
+    {
+        return atomicLoad(head) is null;
+    }
+
+    /// Detach every pending request in constant time. `advance` steps through them.
+    Cancellation take() nothrow @nogc
+    {
+        return empty ? null : cast(Cancellation) atomicExchange(&head, shared(Cancellation).init);
+    }
+
+    static Cancellation advance(Cancellation token) nothrow @nogc
+    {
+        auto following = token.next;
+        token.next = null;
+        return following;
+    }
 }
 
+/// Ceilings of one VM. A script that exceeds one receives an error that it can catch, except for
+/// the deadline of the outermost call.
 struct Limits
 {
+    /// Luau heap.
     size_t vmBytes = 32 << 20;
+    /// One source passed to `execute` or to `Runtime.start`.
     size_t sourceBytes = 1 << 20;
+    /// Data copied by one conversion or buffer operation.
     size_t copyBytes = 4 << 20;
+    /// Longer `print` output is cut at a character boundary.
     uint logMessageBytes = 2048;
+    /// Excess `print` output is discarded and counted. It never fails the script.
     uint logMessagesPerSecond = 128;
-    size_t logTotalBytes = 256 << 10;
-    int deadlineMillis = 1000;
+    uint logBytesPerSecond = 64 << 10;
+    /// Execution time of an outermost call. Nested calls share it.
+    Duration deadline = 1000.msecs;
+    /// Values copied by one conversion, and how deep they nest.
     uint elements = 65_536;
     uint conversionDepth = 32;
+    /// Live native closures, native objects and D handles.
     uint callbacks = 8192;
     uint objects = 4096;
     uint references = 4096;
+    /// Values passed to a call and returned by it.
     uint arguments = 64;
     uint results = 64;
+    /// Calls from D into Luau that nest through callbacks.
     uint depth = 32;
+    /// D memory of closures, objects and `VM.reserveNative`.
     size_t nativeBytes = 16 << 20;
 }
 
+/// Counters of one VM.
 struct VMStats
 {
-    size_t currentBytes, peakBytes, growthAttempts, references, objects,
-        callbacks, logBytes, logMessages, nativeBytes, peakNativeBytes;
+    /// Luau heap, and how often it asked for more memory.
+    size_t currentBytes, peakBytes, growthAttempts;
+    /// Live items that count against `Limits`.
+    size_t references, objects, callbacks, nativeBytes, peakNativeBytes;
+    /// `print` output delivered to the sink, and messages discarded by its limits.
+    size_t logBytes, logMessages, logDropped;
 }
 
+/// Configuration of a `VM`.
 struct VMOptions
 {
     Limits limits;
+    /// Names that allow bindings marked with the same `@Capability`.
     string[] capabilities;
+    /// Receives each line that a script prints.
     void delegate(string) logSink;
+    /// Receives the original exception of a failed callback or cleanup on the owner
+    /// thread. Scripts only see a generic message. The VM is unavailable meanwhile.
+    void delegate(Exception) nativeErrorSink;
 }
 
+/// Life of a VM. Registration ends with the first load of a script.
 enum Phase
 {
     configuring,
@@ -201,31 +288,35 @@ enum Phase
     closed
 }
 
-private void require(bool ok, Failure failure, string message)
+/// Advance a counter whose values stay exact as Luau numbers.
+package(meykolau) long identity(ref long counter)
 {
-    if (!ok)
-        throw new LuauException(failure, message);
+    require(counter < safeInteger, Failure.limit, "Identity space exhausted");
+    return ++counter;
 }
 
-private Failure category(int status, ref Operation op)
+/// The error behind a nonzero status of the latest native operation or call.
+private LuauException nativeFailure(State* state, int status, string source = "", string trace = "")
 {
-    if (status == -2)
-        return Failure.timeout;
-    if (status == -1)
-        return Failure.cancelled;
-    if (status == 4)
-        return Failure.limit;
-    if (op.category >= Failure.min && op.category <= Failure.max)
-        return cast(Failure) op.category;
-    return Failure.runtime;
-}
-
-private string messageText(const(char)[] bytes)
-{
-    foreach (i, char octet; bytes)
-        if (!octet)
-            return diagnosticText(bytes[0 .. i]);
-    return diagnosticText(bytes);
+    int category;
+    auto message = diagnosticText(fromStringz(mx_failure(state, &category)));
+    Failure kind;
+    switch (status)
+    {
+    case Status.timeout:
+        kind = Failure.timeout;
+        break;
+    case Status.cancelled:
+        kind = Failure.cancelled;
+        break;
+    case Status.outOfMemory:
+        kind = Failure.limit;
+        break;
+    default:
+        kind = category >= Failure.min && category <= Failure.max
+            ? cast(Failure) category : Failure.runtime;
+    }
+    return new LuauException(kind, message, source, trace);
 }
 
 package(meykolau) T number(T)(double value)
@@ -234,7 +325,7 @@ package(meykolau) T number(T)(double value)
     static if (isIntegral!T)
     {
         require(value == trunc(value) && value >= T.min && value <= T.max
-                && value >= -9007199254740991.0 && value <= 9007199254740991.0,
+                && value >= -safeInteger && value <= safeInteger,
                 Failure.argument, "Integer outside representable range");
     }
     else static if (is(T == float))
@@ -279,11 +370,26 @@ package(meykolau) struct ModuleBinder
     }
 }
 
+/// Everything the VM knows about one published native object.
+private struct Registration
+{
+    Object instance;
+    ObjectScope owner;
+    /// Serial of the live script wrapper. Zero without one, and always for a host-owned object.
+    size_t wrapper;
+    /// Host retentions that outlive the wrapper.
+    uint leases;
+    /// Handles held by reflected fields.
+    ReferenceScope[string] fields;
+    Nullable!ulong nominalKey;
+}
+
+/// One isolated Luau state with typed access from D. It belongs to the thread that created it. Call
+/// `close` before releasing it.
 final class VM
 {
     private State* state;
     private NativeThread owner;
-    private size_t loggedBytes;
     private size_t nativeBytes, peakNativeBytes;
 
     private void chargeNative(size_t bytes)
@@ -293,6 +399,7 @@ final class VM
         if (peakNativeBytes < nativeBytes)
             peakNativeBytes = nativeBytes;
     }
+
     /// Attribute a host allocation to this VM. Release the reservation when its owner disposes it.
     NativeReservation reserveNative(size_t bytes)
     {
@@ -303,13 +410,39 @@ final class VM
         return new NativeReservation(this, bytes);
     }
 
-    private uint loggedMessages;
+    private size_t loggedBytes, loggedMessages, droppedMessages;
     private void delegate(string) logSink;
+    private void delegate(Exception) nativeErrorSink;
+
+    /// Give the host the original failure. The caller only transports a safe summary.
+    package(meykolau) void reportNative(Exception failure) nothrow
+    {
+        if (!nativeErrorSink)
+            return;
+        immutable outer = cleaning;
+        cleaning = true;
+        scope (exit)
+            cleaning = outer;
+        try
+            nativeErrorSink(failure);
+        catch (Exception)
+        { /* A host observer cannot replace the failure that it observes. */ }
+    }
+
     private Cancellation token;
     private Phase phase_;
     private bool runtimeOwned, inCallback;
 
     private Limits limits;
+    /// Execution limit of the next outermost call.
+    private Duration allowance;
+
+    /// Tighten the execution limit until the next change. The default lifts the restriction.
+    package(meykolau) void restrictExecution(Duration limit = Duration.max)
+    {
+        allowance = min(limit, limits.deadline);
+    }
+
     private uint active;
     private uint liveRefs;
     private CallContext frame;
@@ -319,6 +452,18 @@ final class VM
         size_t elements, bytes;
         bool bounded;
         TableAncestor* ancestor;
+        uint entries;
+        MonoTime end;
+
+        /// A script can choose keys that collide in the associative array under construction, and
+        /// each insertion then costs as much as all the entries before it.
+        void checkTime(Duration limit)
+        {
+            immutable now = MonoTime.currTime;
+            if (end == MonoTime.init)
+                end = now + limit;
+            require(now < end, Failure.timeout, "Conversion deadline exceeded");
+        }
     }
 
     private Conversion conversion;
@@ -339,10 +484,7 @@ final class VM
     {
         require(conversion.level < limits.conversionDepth, Failure.limit, "Conversion depth");
         if (!conversion.level && !conversion.bounded)
-        {
-            conversion.elements = limits.elements;
-            conversion.bytes = limits.copyBytes;
-        }
+            conversion = Conversion(0, limits.elements, limits.copyBytes);
         conversion.level++;
     }
 
@@ -355,81 +497,80 @@ final class VM
     }
 
     private bool[string] exports;
-    private Callback[int] callbacks;
-    private int nextCallback;
+    private Callback[long] callbacks;
+    private long nextCallback;
     package(meykolau) ApiRegistry registry;
     private Table[TypeInfo] metatables;
     private bool[TypeInfo] enumerations;
-    private int[void* ] identities;
-    private Object[int] objects;
-    private ObjectScope[int] objectOwners;
-    private ReferenceScope[string][int] fieldRoots;
-    private size_t[int] wrappers;
+    private long[void* ] identities;
+    private Registration[long] objects;
     private bool[TypeInfo_Class] scriptOwned;
-    private uint[int] leases;
     private Object[ulong][TypeInfo] keyed;
-    private ulong[int] registrationKeys;
     private BoundShape[string] shapes;
-    private int nextId;
+    private long nextId;
 
+    /// Type definitions for the analyzer.
     string definitions()
     {
         check();
         return registry.definitions();
     }
 
+    /// A typed stand-in for one `@native` module.
     string moduleStub(string id)
     {
         check();
         return registry.moduleStub(id);
     }
 
+    /// Hover documentation for luau-lsp, as JSON.
     string editorDocumentation(string identity = "@host")
     {
         check();
         return registry.editorDocumentation(identity);
     }
 
+    /// The registered API as versioned JSON.
     string dumpApi()
     {
         check();
         return registry.json();
     }
 
+    /// The registered API as Markdown.
     string reference()
     {
         check();
         return registry.markdown();
     }
 
-    private bool allowed(string capability)
-    {
-        return registry.permits(capability);
-    }
-
+    /// Open a VM with a sandboxed standard library.
     this(VMOptions options = VMOptions.init)
     {
         owner = NativeThread.getThis();
         limits = options.limits;
         registry = ApiRegistry(options.capabilities);
-        require(limits.deadlineMillis > 0, Failure.configuration,
-                "Expected positive execution deadline");
+        // The bridge adds nanoseconds to a clock reading.
+        require(limits.deadline > Duration.zero && limits.deadline <= int.max.msecs,
+                Failure.configuration, "Invalid execution deadline");
+        restrictExecution();
         require(compatible(), Failure.configuration, "Incompatible Luau ABI");
         token = new Cancellation;
-        GC.setAttr(cast(void*) token, GC.BlkAttr.NO_MOVE);
         state = mx_open(limits.vmBytes, 0);
         require(state !is null, Failure.limit, "VM initialization failed");
         GC.addRoot(cast(void*) token);
-        mx_cancellation(state, &checkCancellation, cast(void*) token, null);
+        mx_cancellation(state, &token.state, null);
         scope (failure)
             close();
         logSink = options.logSink;
+        nativeErrorSink = options.nativeErrorSink;
         auto printer = makeClosure(new PrintCallback(this));
         scope (exit)
             printer.release();
         putGlobal("print", printer);
     }
 
+    /// A token that stops this VM for good, from any thread.
     @property Cancellation cancellation()
     {
         threadCheck();
@@ -439,12 +580,10 @@ final class VM
     package(meykolau) void taskCancellation(Cancellation target)
     {
         check();
-        if (target)
-            GC.setAttr(cast(void*) target, GC.BlkAttr.NO_MOVE);
-        mx_cancellation(state, &checkCancellation, cast(void*) token, cast(void*) target);
+        mx_cancellation(state, &token.state, target ? &target.state : null);
     }
 
-    private void threadCheck()
+    package(meykolau) void threadCheck()
     {
         require(owner is NativeThread.getThis(), Failure.invalidReference, "Wrong VM thread");
     }
@@ -459,12 +598,13 @@ final class VM
         throw new LuauException(Failure.permission, "Mutation unavailable during decision");
     }
 
-    private void check()
+    /// Admit the owner thread to an open VM and collect what Luau released meanwhile.
+    package(meykolau) void check()
     {
         threadCheck();
         require(!cleaning, Failure.invalidReference, "VM unavailable during cleanup");
         require(state !is null, Failure.invalidReference, "Closed VM");
-        int id;
+        long id;
         size_t serial;
         while (mx_release(state, &id, &serial))
             if (id < 0)
@@ -476,11 +616,11 @@ final class VM
                     callbacks.remove(id);
                 }
             }
-            else if (auto current = id in wrappers)
-                if (*current == serial)
+            else if (auto entry = id in objects)
+                if (entry.wrapper == serial)
                 {
-                    wrappers.remove(id);
-                    if (id !in leases)
+                    entry.wrapper = 0;
+                    if (!entry.leases)
                         forget(id);
                 }
     }
@@ -490,26 +630,40 @@ final class VM
         return limits.sourceBytes;
     }
 
+    /// Current counters.
     @property VMStats stats()
     {
         check();
-        return VMStats(mx_current(state), mx_peak(state), mx_attempts(state), liveRefs,
-                objects.length, callbacks.length, loggedBytes, loggedMessages,
-                nativeBytes, peakNativeBytes);
+        VMStats result;
+        result.currentBytes = mx_current(state);
+        result.peakBytes = mx_peak(state);
+        result.growthAttempts = mx_attempts(state);
+        result.references = liveRefs;
+        result.objects = objects.length;
+        result.callbacks = callbacks.length;
+        result.nativeBytes = nativeBytes;
+        result.peakNativeBytes = peakNativeBytes;
+        result.logBytes = loggedBytes;
+        result.logMessages = loggedMessages;
+        result.logDropped = droppedMessages;
+        return result;
     }
 
+    /// Current phase.
     @property Phase phase()
     {
         threadCheck();
         return phase_;
     }
 
+    /// Live D handles.
     @property uint referenceCount()
     {
         threadCheck();
         return liveRefs;
     }
 
+    /// Destroy the state and expire every handle. Later calls do nothing.
     void close()
     {
         threadCheck();
@@ -518,7 +672,7 @@ final class VM
         require(!active, Failure.configuration, "Cannot close active VM");
         require(!runtimeOwned, Failure.configuration, "Runtime owns this VM");
         phase_ = Phase.closing;
-        token.detach();
+        token.retire();
         mx_close(state);
         GC.removeRoot(cast(void*) token);
         state = null;
@@ -526,21 +680,19 @@ final class VM
             GC.removeRoot(cast(void*) cb);
         callbacks = null;
         logSink = null;
-        foreach (scopeOwner; objectOwners)
-            scopeOwner.ids = null;
-        objectOwners = null;
-        foreach (fields; fieldRoots)
-            foreach (roots; fields)
+        nativeErrorSink = null;
+        foreach (ref entry; objects)
+        {
+            if (entry.owner)
+                entry.owner.ids = null;
+            foreach (roots; entry.fields)
                 roots.close();
-        fieldRoots = null;
+        }
         objects = null;
         nativeBytes = 0;
         identities = null;
         keyed = null;
         shapes = null;
-        registrationKeys = null;
-        wrappers = null;
-        leases = null;
         metatables = null;
         liveRefs = 0;
         phase_ = Phase.closed;
@@ -552,25 +704,23 @@ final class VM
         require(phase_ == Phase.configuring, Failure.configuration, "VM already sealed");
         identifier(name);
         require(name !in exports, Failure.configuration, "Duplicate export");
-        Operation op;
-        op.code = OpCode.getGlobal;
-        op.name = name.toStringz;
+        auto op = Operation(code: OpCode.getGlobal, name: name.toStringz);
         run(op);
         scope (exit)
-            lua_settop(state, lua_gettop(state) - 1);
-        require(lua_type(state, -1) == 0, Failure.configuration, "Reserved global");
+            pop();
+        require(lua_type(state, -1) == Tag.nil, Failure.configuration, "Reserved global");
     }
 
+    /// End registration. The first load does it implicitly.
     void seal()
     {
         check();
         if (phase_ == Phase.running)
             return;
-        Operation op;
         try
         {
             registry.validate();
-            run(op);
+            run(OpCode.seal);
         }
         catch (LuauException ex)
         {
@@ -582,33 +732,77 @@ final class VM
 
     private void run(ref Operation op, int args = 0)
     {
-        auto status = mx_op(state, &op, args);
-        if (status)
-            throw new LuauException(category(status, op), messageText(op.error));
+        if (auto status = mx_op(state, &op, args))
+            throw nativeFailure(state, status);
     }
 
-    version (unittest)
+    private void run(OpCode code, int args = 0)
     {
-        package(meykolau) size_t growthAttempts()
-        {
-            return mx_attempts(state);
-        }
-
-        package(meykolau) void failGrowth(size_t ordinal)
-        {
-            mx_fail(state, ordinal);
-        }
+        auto op = Operation(code: code);
+        run(op, args);
     }
-    private void reserve()
+
+    private void pop()
     {
-        require(lua_checkstack(state, 1) != 0, Failure.limit, "VM stack limit");
+        lua_settop(state, lua_gettop(state) - 1);
     }
 
-    void registerFunction(alias fn)(string name)
+    /// Convert the value on top of the stack and remove it.
+    private T take(T)()
+    {
+        scope (exit)
+            pop();
+        return read!T(-1);
+    }
+
+    /// One access of the host. It has a conversion budget of its own and leaves no stack behind.
+    private struct Access
+    {
+        private VM vm;
+        private int base;
+        private Conversion outer;
+
+        @disable this(this);
+
+        ~this()
+        {
+            lua_settop(vm.state, base);
+            vm.conversion = outer;
+        }
+    }
+
+    private Access access()
+    {
+        return Access(this, lua_gettop(state), beginBoundary());
+    }
+
+    version (MeykolauTests) package(meykolau) void failGrowth(size_t ordinal)
+    {
+        mx_fail(state, ordinal);
+    }
+
+    private void reserve(int slots = 1)
+    {
+        require(lua_checkstack(state, slots) != 0, Failure.limit, "VM stack limit");
+    }
+
+    /// Push the first entry at or after the position `at` and return the position that follows
+    /// it, or push nothing and return -1. The table must not change meanwhile.
+    private int nextEntry(int table, int at)
+    {
+        if (++conversion.entries % 256 == 0)
+            conversion.checkTime(allowance);
+        reserve(2);
+        return lua_rawiter(state, table, at);
+    }
+
+    /// Publish a D function, with its `@Expose` overloads, as a global. The name comes from the
+    /// declaration, or from its `@ScriptName`.
+    void registerFunction(alias fn)(string name = publicName!(FreeFunctions!fn[0]))
     {
         config(name);
         alias group = FreeFunctions!fn;
-        if (!allowed(requiredCapability!(group[0])))
+        if (!permits(requiredCapability!(group[0])))
             return;
         static if (group.length == 1)
             auto callback = binding!(group[0])();
@@ -628,7 +822,7 @@ final class VM
         config(contract.name);
         require(contract.callable && handler !is null, Failure.configuration,
                 "Expected callable manual binding");
-        if (!allowed(contract.capability))
+        if (!permits(contract.capability))
             return;
         auto callback = new ManualCallback(this, contract.snapshot(), handler);
         auto fn = makeClosure(callback);
@@ -640,12 +834,14 @@ final class VM
         putGlobal(contract.name, fn);
     }
 
+    /// Create an owner for several handles.
     ReferenceScope referenceScope()
     {
         check();
         return new ReferenceScope(this);
     }
 
+    /// Publish a delegate as a global. Pass `query` if it has no effect. See `Query`.
     void registerDelegate(D)(string name, D handler, bool query = false)
             if (isDelegate!D)
     {
@@ -679,19 +875,13 @@ final class VM
             lua_settop(state, base);
         push(threads);
         push(driver);
-        Operation op;
-        op.code = OpCode.retireThread;
-        run(op, 2);
+        run(OpCode.retireThread, 2);
     }
 
     package(meykolau) Function taskErrorHandler()
     {
-        Operation op;
-        op.code = OpCode.threadError;
-        run(op);
-        scope (exit)
-            lua_settop(state, lua_gettop(state) - 1);
-        return read!Function(-1);
+        run(OpCode.threadError);
+        return take!Function();
     }
 
     package(meykolau) void claim()
@@ -727,14 +917,9 @@ final class VM
         return fromStringz(p).idup;
     }
 
-    package(meykolau) bool permits(string capability)
+    package(meykolau) bool permits(string capability) const
     {
-        return allowed(capability);
-    }
-
-    package(meykolau) void ownerCheck()
-    {
-        check();
+        return registry.permits(capability);
     }
 
     package(meykolau) void install(T)(string name, T value)
@@ -743,6 +928,7 @@ final class VM
         putGlobal(name, value);
     }
 
+    /// Turn a delegate into a Luau function without publishing it.
     Function bind(D)(D dg, bool query = false) if (isDelegate!D)
     {
         check();
@@ -755,7 +941,7 @@ final class VM
 
     package(meykolau) Function binding(alias fn)()
     {
-        require(allowed(requiredCapability!fn), Failure.configuration, "Missing capability");
+        require(permits(requiredCapability!fn), Failure.configuration, "Missing capability");
         return makeClosure(new TypedCallback!fn(this));
     }
 
@@ -763,9 +949,8 @@ final class VM
     {
         auto token = cast(void*) callback;
         GC.setAttr(token, GC.BlkAttr.NO_MOVE);
-        require(callbacks.length < limits.callbacks && nextCallback < int.max,
-                Failure.limit, "Callback limit");
-        auto id = -(++nextCallback);
+        require(callbacks.length < limits.callbacks, Failure.limit, "Callback limit");
+        auto id = -identity(nextCallback);
         auto bytes = callback.bodyBytes;
         chargeNative(bytes);
         scope (failure)
@@ -777,17 +962,12 @@ final class VM
             GC.removeRoot(token);
             callbacks.remove(id);
         }
-        Operation op;
-        op.code = OpCode.closure;
-        op.slot = id;
-        op.entry = &dispatchCallback;
-        op.context = token;
+        auto op = Operation(code: OpCode.closure, context: token, entry: &dispatchCallback, id: id);
         run(op);
-        scope (exit)
-            lua_settop(state, lua_gettop(state) - 1);
-        return read!Function(-1);
+        return take!Function();
     }
 
+    /// Register several types in order.
     void register(Types...)() if (Types.length > 1)
     {
         check();
@@ -798,6 +978,7 @@ final class VM
             register!T();
     }
 
+    /// Register an enum. Its members cross the boundary as strings.
     void register(T)() if (is(T == enum))
     {
         check();
@@ -808,6 +989,7 @@ final class VM
         enumerations[typeid(T)] = true;
     }
 
+    /// Register a `@ScriptClass` or `@ScriptValue`. Bases come first.
     void register(T)() if (!is(T == enum))
     {
         check();
@@ -848,7 +1030,7 @@ final class VM
                             Failure.configuration, "Reserved member name");
                     static if (isSomeFunction!member && !__traits(isStaticFunction, member)
                             && !(functionAttributes!member & FunctionAttribute.property))
-                        if (allowed(requiredCapability!member))
+                        if (permits(requiredCapability!member))
                             {
                             static if (Methods!(original, name).length == 1)
                                 index.methods[publicKey] = makeClosure(new TypedCallback!(member,
@@ -875,7 +1057,9 @@ final class VM
         registry.register!T();
     }
 
-    void exportType(T)(string name)
+    /// Publish the constructors and static functions of a registered type, or the members of an
+    /// enum, as a global table.
+    void exportType(T)(string name = publicName!T)
     {
         config(name);
         if (!registry.permitsType!T())
@@ -906,7 +1090,7 @@ final class VM
                 alias group = ExportGroup!(T, key);
                 static if (group.length)
                 {
-                    if (allowed(requiredCapability!(group[0])))
+                    if (permits(requiredCapability!(group[0])))
                     {
                         static if (group.length > 1)
                             auto f = makeClosure(new OverloadGroup!(T, "", group)(this));
@@ -926,11 +1110,12 @@ final class VM
         return ns;
     }
 
+    /// Define an arithmetic or comparison metamethod of a `@ScriptValue`.
     void registerOperator(T, alias fn)(string name)
     {
         check();
         require(phase_ == Phase.configuring, Failure.configuration, "VM already sealed");
-        if (!allowed(requiredCapability!fn))
+        if (!permits(requiredCapability!fn))
             return;
         registry.registerOperator!(T, fn)(name);
         scope (failure)
@@ -941,42 +1126,29 @@ final class VM
         metatables[typeid(T)].set(name, f);
     }
 
+    /// Revoke a published object. Every wrapper that scripts still hold becomes invalid.
     void invalidate(T)(T object) if (is(T == class))
     {
         check();
-        auto key = cast(void*) object;
-        if (auto id = key in identities)
-        {
+        if (auto id = cast(void*) object in identities)
             forget(*id);
-        }
     }
 
-    private void forget(int id)
+    private void forget(long id)
     {
-        if (auto object = id in objects)
-        {
-            nativeBytes -= typeid(*object).initializer.length;
-            if (auto key = id in registrationKeys)
-            {
-                keyed[typeid(*object)].remove(*key);
-                registrationKeys.remove(id);
-            }
-            identities.remove(cast(void*)*object);
-        }
-        if (auto scopeOwner = id in objectOwners)
-        {
-            scopeOwner.ids.remove(id);
-            objectOwners.remove(id);
-        }
-        if (auto fields = id in fieldRoots)
-        {
-            foreach (roots; *fields)
-                roots.close();
-            fieldRoots.remove(id);
-        }
+        auto entry = id in objects;
+        if (!entry)
+            return;
+        auto retired = *entry;
         objects.remove(id);
-        leases.remove(id);
-        wrappers.remove(id);
+        identities.remove(cast(void*) retired.instance);
+        nativeBytes -= typeid(retired.instance).initializer.length;
+        if (!retired.nominalKey.isNull)
+            keyed[typeid(retired.instance)].remove(retired.nominalKey.get);
+        if (retired.owner)
+            retired.owner.ids.remove(id);
+        foreach (roots; retired.fields)
+            roots.close();
     }
 
     /// Keep an exported script-owned object alive independently of its userdata.
@@ -987,39 +1159,38 @@ final class VM
         require(id !is null && scriptOwned[typeid(value)],
                 Failure.invalidReference, "Expected live script-owned object");
         auto retention = new ObjectLease(this, *id);
-        auto count = leases.get(*id, 0u);
-        require(count < uint.max, Failure.limit, "Lease limit");
-        leases[*id] = count + 1;
+        auto entry = *id in objects;
+        require(entry.leases < uint.max, Failure.limit, "Lease limit");
+        ++entry.leases;
         return retention;
     }
 
+    /// Run a full Luau garbage collection.
     void collect()
     {
         check();
-        Operation op;
-        op.code = OpCode.collect;
-        run(op);
+        run(OpCode.collect);
         check();
     }
 
-    private int attach(Object value)
+    private long attach(Object value)
     {
-        require(nextId < int.max && objects.length < limits.objects,
-                Failure.limit, "Native object limit");
-        auto id = ++nextId;
+        require(objects.length < limits.objects, Failure.limit, "Native object limit");
+        auto id = identity(nextId);
         auto key = cast(void*) value;
         GC.setAttr(key, GC.BlkAttr.NO_MOVE);
         auto bytes = typeid(value).initializer.length;
         chargeNative(bytes);
         scope (failure)
             nativeBytes -= bytes;
-        objects[id] = value;
+        objects[id] = Registration(value);
         scope (failure)
             objects.remove(id);
         identities[key] = id;
         return id;
     }
 
+    /// Create an owner for host objects.
     ObjectScope objectScope()
     {
         check();
@@ -1033,6 +1204,7 @@ final class VM
         return cast(T) keyed.get(typeid(T), null).get(key, null);
     }
 
+    /// Live registrations of one nominal class.
     size_t registeredCount(T)() if (is(T : NominalObject))
     {
         check();
@@ -1051,6 +1223,7 @@ final class VM
         return snapshot;
     }
 
+    /// Revoke every live object of one nominal class.
     void invalidateRegistered(T)() if (is(T : NominalObject))
     {
         check();
@@ -1058,6 +1231,7 @@ final class VM
             invalidate(obj);
     }
 
+    /// Publish hand-written functions as a global table.
     void registerNamespace(string name, ManualBinding[] bindings)
     {
         config(name);
@@ -1083,7 +1257,7 @@ final class VM
             validateManual(decl);
             require(decl.callable && b.invoke && !ns.contains(decl.name),
                     Failure.configuration, "Invalid namespace member");
-            if (!allowed(decl.capability))
+            if (!permits(decl.capability))
                 continue;
             auto fn = makeClosure(new ManualCallback(this, decl, b.invoke));
             scope (exit)
@@ -1137,7 +1311,7 @@ final class VM
             shape.declared[d.name] = true;
             if (d.callable)
                 validateManual(d);
-            if (!allowed(d.capability))
+            if (!permits(d.capability))
                 continue;
             auto b = BoundMember(ManualBinding(d, member.invoke, member.write));
             d.declaredBy = name;
@@ -1215,16 +1389,17 @@ final class VM
     // Structural table contents and function behavior remain the manual adapter's contract.
     private void checkNominalResult(ref ApiType type, int index)
     {
-        if (type.kind == TypeKind.optional && lua_type(state, index) != 0)
+        if (type.kind == TypeKind.optional && lua_type(state, index) != Tag.nil)
             checkNominalResult(type.children[0], index);
         if (type.kind != TypeKind.named || type.name !in shapes)
             return;
         auto registered = mx_object(state, index) in objects;
-        auto instance = registered ? cast(NominalObject)*registered : null;
+        auto instance = registered ? cast(NominalObject) registered.instance : null;
         require(instance && matchesShape(instance, type.name), Failure.argument,
                 "Invalid nominal result");
     }
 
+    /// Publish a nominal object as a global.
     void setNominalGlobal(T)(string name, T value) if (is(T : NominalObject))
     {
         config(name);
@@ -1262,7 +1437,7 @@ final class VM
             }
         }
         auto key = cast(void*) value;
-        int id;
+        long id;
         bool created;
         if (auto existing = key in identities)
             id = *existing;
@@ -1274,7 +1449,7 @@ final class VM
             if (nominal)
             {
                 keyed[typeid(value)][nominal.bindingKey] = value;
-                registrationKeys[id] = nominal.bindingKey;
+                objects[id].nominalKey = nominal.bindingKey;
             }
             created = true;
         }
@@ -1282,15 +1457,14 @@ final class VM
             if (created)
                 invalidate(value);
         push(*meta);
-        Operation op;
         auto owned = scriptOwned[typeid(value)];
-        op.code = owned ? OpCode.scriptObject : OpCode.hostObject;
-        op.slot = id;
+        auto op = Operation(code: owned ? OpCode.scriptObject : OpCode.hostObject, id: id);
         run(op, 1);
         if (owned)
-            wrappers[id] = op.size;
+            objects[id].wrapper = op.size;
     }
 
+    /// Publish a value as a read-only global. Containers are copied and frozen.
     void setGlobal(T)(string name, T value)
     {
         config(name);
@@ -1308,29 +1482,24 @@ final class VM
         scope (exit)
             lua_settop(state, base);
         marshal!frozen(value);
-        Operation op;
-        op.code = OpCode.setGlobal;
-        op.name = name.toStringz;
+        auto op = Operation(code: OpCode.setGlobal, name: name.toStringz);
         exports[name] = true;
         scope (failure)
             exports.remove(name);
         run(op, 1);
     }
 
+    /// Read a global of the shared environment. Scripts write to their own.
     T getGlobal(T)(string name)
     {
         check();
         identifier(name);
-        Operation op;
-        op.code = OpCode.getGlobal;
-        op.name = name.toStringz;
-        auto base = lua_gettop(state);
-        scope (exit)
-            lua_settop(state, base);
+        auto op = Operation(code: OpCode.getGlobal, name: name.toStringz);
         run(op);
-        return read!T(-1);
+        return take!T();
     }
 
+    /// Instantiate a chunk in an environment of its own.
     Function load(Chunk chunk)
     {
         check();
@@ -1342,11 +1511,10 @@ final class VM
     package(meykolau) Function loadChunk(Chunk chunk)
     {
         auto control = newControl();
-        Operation op;
-        op.code = OpCode.load;
-        op.name = chunk.sourceName.toStringz;
+        auto op = Operation(code: OpCode.load, name: chunk.sourceName.toStringz);
         op.data = chunk.bytes.ptr;
         op.size = chunk.bytes.length;
+        op.id = allowance.total!"nsecs";
         run(op);
         control.slot = op.slot;
         control.source = chunk.sourceName;
@@ -1354,6 +1522,7 @@ final class VM
         return Function(control);
     }
 
+    /// Compile, load and call once.
     T execute(T = void)(string source, string sourceName,
             CompileOptions options = CompileOptions.init)
     {
@@ -1376,8 +1545,7 @@ final class VM
         auto control = newControl();
         reserve();
         lua_pushvalue(state, index);
-        Operation op;
-        op.code = OpCode.retain;
+        auto op = Operation(code: OpCode.retain);
         run(op, 1);
         control.slot = op.slot;
         liveRefs++;
@@ -1389,35 +1557,26 @@ final class VM
             if (hasUDA!(T, ScriptValue) || is(T : NominalObject))
     {
         check();
-        auto base = lua_gettop(state);
-        scope (exit)
-            lua_settop(state, base);
         push(value);
-        return read!OpaqueUserdata(-1);
+        return take!OpaqueUserdata();
     }
 
+    /// Create a table. With weak keys, an entry disappears with its key.
     Table newTable(bool weakKeys = false)
     {
         check();
-        Operation op;
-        op.code = weakKeys ? OpCode.weakKeys : OpCode.newTable;
-        run(op);
-        scope (exit)
-            lua_settop(state, lua_gettop(state) - 1);
-        return read!Table(-1);
+        run(weakKeys ? OpCode.weakKeys : OpCode.newTable);
+        return take!Table();
     }
 
+    /// Create a zeroed buffer.
     Buffer newBuffer(size_t length)
     {
         check();
         require(length <= limits.copyBytes, Failure.limit, "Buffer size limit");
-        Operation op;
-        op.code = OpCode.newBuffer;
-        op.size = length;
+        auto op = Operation(code: OpCode.newBuffer, size: length);
         run(op);
-        scope (exit)
-            lua_settop(state, lua_gettop(state) - 1);
-        return read!Buffer(-1);
+        return take!Buffer();
     }
 
     // Consume only explicit callback-result transfers. All tuple slots are rooted
@@ -1491,20 +1650,13 @@ final class VM
         else static if (is(T == string) || is(T == ByteString))
         {
             static if (is(T == string))
-            {
                 auto data = value;
-            }
             else
-            {
                 auto data = cast(string) value.bytes;
-            }
             charge(data.length);
             static if (is(T == string))
                 checkText(data);
-            Operation op;
-            op.code = OpCode.pushString;
-            op.data = data.ptr;
-            op.size = data.length;
+            auto op = Operation(code: OpCode.pushString, data: data.ptr, size: data.length);
             run(op);
         }
         else static if (isDelegate!T)
@@ -1536,11 +1688,9 @@ final class VM
             auto meta = typeid(T) in metatables;
             require(meta !is null, Failure.configuration, "Unregistered value");
             push(*meta);
-            Operation op;
-            op.code = OpCode.copyValue;
+            auto op = Operation(code: OpCode.copyValue, slot: meta.control.slot);
             op.data = cast(const(char)*)&value;
             op.size = T.sizeof;
-            op.slot = meta.control.slot;
             run(op, 1);
         }
         else static if (is(T == class) && hasUDA!(T, ScriptClass))
@@ -1567,9 +1717,7 @@ final class VM
             scope (failure)
                 lua_settop(state, base);
             charge(T.sizeof);
-            Operation create;
-            create.code = OpCode.newTable;
-            run(create);
+            run(OpCode.newTable);
             static foreach (i, name; FieldNameTuple!T)
             {
                 {
@@ -1577,16 +1725,12 @@ final class VM
                     lua_pushvalue(state, base + 1);
                     marshal!(frozen, true)(name);
                     marshal!(frozen, true)(value.tupleof[i]);
-                    Operation set;
-                    set.code = OpCode.rawSet;
-                    run(set, 3);
+                    run(OpCode.rawSet, 3);
                 }
             }
             reserve();
             lua_pushvalue(state, base + 1);
-            Operation seal;
-            seal.code = OpCode.freeze;
-            run(seal, 1);
+            run(OpCode.freeze, 1);
         }
         else static if (isArray!T || isAssociativeArray!T)
         {
@@ -1606,9 +1750,7 @@ final class VM
             auto base = lua_gettop(state);
             scope (failure)
                 lua_settop(state, base);
-            Operation create;
-            create.code = OpCode.newTable;
-            run(create);
+            run(OpCode.newTable);
             foreach (key, ref item; value)
             {
                 reserve();
@@ -1623,17 +1765,13 @@ final class VM
                 else
                     marshal!(frozen, record)(key + 1);
                 marshal!(frozen, record)(item);
-                Operation set;
-                set.code = OpCode.rawSet;
-                run(set, 3);
+                run(OpCode.rawSet, 3);
             }
             static if (frozen || record)
             {
                 reserve();
                 lua_pushvalue(state, base + 1);
-                Operation seal;
-                seal.code = OpCode.freeze;
-                run(seal, 1);
+                run(OpCode.freeze, 1);
             }
         }
         else
@@ -1651,25 +1789,25 @@ final class VM
         {
             switch (tag)
             {
-            case 0:
+            case Tag.nil:
                 return Value(null);
-            case 1:
+            case Tag.boolean:
                 return Value(read!bool(index));
-            case 3:
+            case Tag.number:
                 return Value(read!double(index));
-            case 4:
+            case Tag.vector:
                 return Value(read!Vector(index));
-            case 5:
+            case Tag.string:
                 return Value(read!ByteString(index));
-            case 6:
+            case Tag.table:
                 return Value(read!Table(index));
-            case 7:
+            case Tag.function_:
                 return Value(read!Function(index));
-            case 8:
+            case Tag.userdata:
                 return Value(read!OpaqueUserdata(index));
-            case 9:
+            case Tag.thread:
                 return Value(read!Thread(index));
-            case 10:
+            case Tag.buffer:
                 return Value(read!Buffer(index));
             default:
                 throw new LuauException(Failure.argument, "Unsupported dynamic value");
@@ -1691,17 +1829,17 @@ final class VM
         }
         else static if (is(T == bool))
         {
-            require(tag == 1, Failure.argument, "Expected boolean");
+            require(tag == Tag.boolean, Failure.argument, "Expected boolean");
             return lua_toboolean(state, index) != 0;
         }
         else static if ((isIntegral!T && !isSomeChar!T) || is(T == float) || is(T == double))
         {
-            require(tag == 3, Failure.argument, "Expected number");
+            require(tag == Tag.number, Failure.argument, "Expected number");
             return number!T(lua_tonumberx(state, index, null));
         }
         else static if (is(T == string) || is(T == ByteString))
         {
-            require(tag == 5, Failure.argument, "Expected string");
+            require(tag == Tag.string, Failure.argument, "Expected string");
             size_t length;
             auto ptr = lua_tolstring(state, index, &length);
             charge(length);
@@ -1735,15 +1873,15 @@ final class VM
         }
         else static if (is(T == class) && hasUDA!(T, ScriptClass))
         {
-            auto instance = mx_object(state, index) in objects;
-            require(instance !is null, Failure.invalidReference, "Invalid native object");
-            auto actual = cast(T)*instance;
+            auto entry = mx_object(state, index) in objects;
+            require(entry !is null, Failure.invalidReference, "Invalid native object");
+            auto actual = cast(T) entry.instance;
             require(actual !is null, Failure.argument, "Incorrect native class");
             return actual;
         }
         else static if (is(T == Vector))
         {
-            require(tag == 4, Failure.argument, "Expected vector");
+            require(tag == Tag.vector, Failure.argument, "Expected vector");
             auto p = lua_tovector(state, index);
             return Vector(number!float(p[0]), number!float(p[1]), number!float(p[2]));
         }
@@ -1755,13 +1893,13 @@ final class VM
         else static if (is(T == Nullable!U, U))
         {
             T value;
-            if (tag > 0)
+            if (tag > Tag.nil)
                 value = read!U(index);
             return value;
         }
         else static if (isArray!T || isAssociativeArray!T || hasUDA!(T, ScriptRecord))
         {
-            require(tag == 6, Failure.argument, "Expected table");
+            require(tag == Tag.table, Failure.argument, "Expected table");
             auto base = lua_gettop(state);
             auto absolute = index > 0 ? index : base + index + 1;
             // Rooted VM object identity survives stack growth. This D-stack
@@ -1809,18 +1947,8 @@ final class VM
             scope (failure)
                 releaseConverted(result);
             size_t seen;
-            reserve();
-            lua_pushnil(state);
-            while (true)
+            for (int at = nextEntry(absolute, 0); at >= 0; at = nextEntry(absolute, at))
             {
-                reserve();
-                lua_pushvalue(state, absolute);
-                lua_insert(state, -2);
-                Operation next;
-                next.code = OpCode.next;
-                run(next, 2);
-                if (lua_gettop(state) == base)
-                    break;
                 static if (hasUDA!(T, ScriptRecord))
                 {
                     auto key = read!string(-2);
@@ -1851,7 +1979,7 @@ final class VM
                     result[key - 1] = read!E(-1);
                 }
                 seen++;
-                lua_settop(state, base + 1);
+                lua_settop(state, base);
             }
             static if (hasUDA!(T, ScriptRecord))
             {
@@ -1967,12 +2095,13 @@ final class ObjectScope
 {
     private VM owner;
     private bool closed;
-    private bool[int] ids;
+    private bool[long] ids;
     private this(VM vm)
     {
         owner = vm;
     }
 
+    /// Take ownership of an object of a registered `hostOwned` class.
     T adopt(T)(T object) if (is(T == class))
     {
         owner.check();
@@ -1982,13 +2111,15 @@ final class ObjectScope
                 "Expected registered host-owned class");
         auto existing = cast(void*) object in owner.identities;
         auto id = existing ? *existing : owner.attach(object);
-        require(id !in owner.objectOwners || owner.objectOwners[id] is this,
-                Failure.configuration, "Object already has another owner");
-        owner.objectOwners[id] = this;
+        auto entry = id in owner.objects;
+        require(!entry.owner || entry.owner is this, Failure.configuration,
+                "Object already has another owner");
+        entry.owner = this;
         ids[id] = true;
         return object;
     }
 
+    /// Revoke every object of this scope.
     void close()
     {
         owner.threadCheck();
@@ -2001,6 +2132,7 @@ final class ObjectScope
     }
 }
 
+/// Host memory counted against `Limits.nativeBytes`. See `VM.reserveNative`.
 final class NativeReservation
 {
     private VM owner;
@@ -2011,6 +2143,7 @@ final class NativeReservation
         this.bytes = bytes;
     }
 
+    /// Return the bytes to the budget. Later calls do nothing.
     void release()
     {
         owner.threadCheck();
@@ -2020,28 +2153,25 @@ final class NativeReservation
     }
 }
 
+/// A host retention of a script-owned object. See `VM.lease`.
 final class ObjectLease
 {
     private VM owner;
-    private int id;
-    private this(VM vm, int id)
+    private long id;
+    private this(VM vm, long id)
     {
         owner = vm;
         this.id = id;
     }
 
+    /// Let the object end with its last wrapper. Later calls do nothing.
     void release()
     {
         owner.threadCheck();
-        if (!id)
-            return;
-        if (auto count = id in owner.leases)
-            if (--*count == 0)
-            {
-                owner.leases.remove(id);
-                if (id !in owner.wrappers)
-                    owner.forget(id);
-            }
+        // An invalidated object has no entry. Identities are never reused.
+        if (auto entry = id in owner.objects)
+            if (--entry.leases == 0 && !entry.wrapper)
+                owner.forget(id);
         id = 0;
     }
 }
@@ -2080,6 +2210,7 @@ final class ReferenceScope
         c.scopeOwner = this;
     }
 
+    /// Retain a handle until this scope closes.
     Ref!k keep(int k)(Ref!k value)
     {
         owner.check();
@@ -2089,6 +2220,7 @@ final class ReferenceScope
         return refValue;
     }
 
+    /// Release every handle of this scope.
     void close()
     {
         owner.threadCheck();
@@ -2129,12 +2261,17 @@ private void drop(Control control)
     control.owner = null;
 }
 
-alias Table = Ref!6;
-alias Function = Ref!7;
-alias Thread = Ref!9;
-alias Buffer = Ref!10;
+/// Handle of a table. Access is raw and never runs a metamethod.
+alias Table = Ref!(Tag.table);
+/// Handle of a function.
+alias Function = Ref!(Tag.function_);
+/// Handle of a coroutine.
+alias Thread = Ref!(Tag.thread);
+/// Handle of a byte buffer.
+alias Buffer = Ref!(Tag.buffer);
 
-struct Ref(int kind) if (kind >= 6 && kind <= 10)
+/// An owned handle of a Luau value. Copies share one retention, so releasing one expires all.
+struct Ref(int kind) if (kind >= Tag.table && kind <= Tag.buffer)
 {
     private Control control;
     private VM vm()
@@ -2145,26 +2282,29 @@ struct Ref(int kind) if (kind >= 6 && kind <= 10)
         return control.owner;
     }
 
+    /// Give up the retention. Later calls do nothing.
     void release()
     {
         drop(control);
     }
 
+    /// Whether this live handle comes from `owner`.
     bool belongsTo(VM owner)
     {
         return vm is owner;
     }
 
+    /// Create an independent handle of the same value.
     typeof(this) retain()
     {
         auto owner = vm;
         owner.push(this);
         scope (exit)
-            lua_settop(owner.state, lua_gettop(owner.state) - 1);
+            owner.pop();
         return typeof(this)(owner.retainAt(-1));
     }
 
-    static if (kind == 7)
+    static if (kind == Tag.function_) /// View the function as a D delegate. It works as long as this handle.
         D asDelegate(D)() if (isDelegate!D)
         {
             auto aliasRef = this;
@@ -2176,38 +2316,28 @@ struct Ref(int kind) if (kind >= 6 && kind <= 10)
             return &invoke;
         }
 
-    static if (kind == 7)
+    static if (kind == Tag.function_) /// Call the function and convert its results. A script error arrives as `LuauException`.
         T call(T = void, Args...)(Args args)
         {
             auto owner = vm;
             require(owner.active < owner.limits.depth
                     && args.length <= owner.limits.arguments, Failure.limit, "Call limit");
-            auto base = lua_gettop(owner.state);
-            auto budget = owner.beginBoundary();
-            scope (exit)
-                owner.conversion = budget;
+            auto access = owner.access();
             owner.active++;
             scope (exit)
-                {
                 owner.active--;
-                lua_settop(owner.state, base);
-            }
             owner.push(this);
             foreach (ref arg; args)
                 owner.push(arg);
-            Operation op;
-            long nanoseconds = owner.limits.deadlineMillis * 1_000_000L;
-            char[1024] trace;
-            char[201] source;
-            auto status = mx_call(owner.state, &op, args.length, nanoseconds,
-                    trace.ptr, trace.length, source.ptr, source.length);
-            if (status)
-                {
-                auto kind = category(status, op);
-                throw new LuauException(kind, messageText(op.error), source[0]
-                        ? messageText(source) : control.source, messageText(trace));
-            }
-            int count = lua_gettop(owner.state) - base;
+            char[1024] trace = void;
+            char[201] source = void;
+            if (auto status = mx_call(owner.state, args.length,
+                    owner.allowance.total!"nsecs", trace.ptr, trace.length,
+                    source.ptr, source.length))
+                throw nativeFailure(owner.state, status, source[0]
+                        ? diagnosticText(fromStringz(source.ptr)) : control.source,
+                        diagnosticText(fromStringz(trace.ptr)));
+            int count = lua_gettop(owner.state) - access.base;
             require(count <= owner.limits.results, Failure.limit, "Result limit");
             static if (isTuple!T)
                 {
@@ -2216,7 +2346,7 @@ struct Ref(int kind) if (kind >= 6 && kind <= 10)
                 scope (failure)
                     releaseConverted(result);
                 static foreach (i, E; T.Types)
-                    result[i] = owner.read!E(base + cast(int) i + 1);
+                    result[i] = owner.read!E(access.base + cast(int) i + 1);
                 return result;
             }
             else static if (!is(T == void))
@@ -2226,18 +2356,17 @@ struct Ref(int kind) if (kind >= 6 && kind <= 10)
             }
         }
 
-    static if (kind == 8)
+    static if (kind == Tag.userdata)
     {
+        /// The nominal object behind this userdata.
         T object(T)() if (is(T : NominalObject))
         {
             auto owner = vm;
-            auto base = lua_gettop(owner.state);
-            scope (exit)
-                lua_settop(owner.state, base);
             owner.push(this);
-            return owner.read!T(-1);
+            return owner.take!T();
         }
 
+        /// Copy out a `@ScriptValue` if the userdata has exactly this type.
         bool tryCopy(T)(out T value) if (hasUDA!(T, ScriptValue))
         {
             static assert(safeValue!T && __traits(isPOD, T));
@@ -2245,16 +2374,16 @@ struct Ref(int kind) if (kind >= 6 && kind <= 10)
             auto meta = typeid(T) in owner.metatables;
             if (!meta)
                 return false;
-            auto base = lua_gettop(owner.state);
-            scope (exit)
-                lua_settop(owner.state, base);
             owner.push(this);
+            scope (exit)
+                owner.pop();
             return mx_copyvalue(owner.state, -1, meta.control.slot, &value, T.sizeof) != 0;
         }
     }
 
-    static if (kind == 6)
+    static if (kind == Tag.table)
     {
+        /// Identity, not content.
         bool sameTable(Table other)
         {
             auto owner = vm;
@@ -2267,53 +2396,46 @@ struct Ref(int kind) if (kind >= 6 && kind <= 10)
             return lua_topointer(owner.state, -1) == lua_topointer(owner.state, -2);
         }
 
+        /// Also true for a protected metatable.
         bool hasMetatable()
         {
             auto owner = vm;
             owner.push(this);
-            Operation op;
-            op.code = OpCode.tableMeta;
+            auto op = Operation(code: OpCode.tableMeta);
             owner.run(op, 1);
             return op.slot != 0;
         }
 
+        /// Count entries of any key, stopping at `limit`.
         size_t countUpTo(size_t limit)
         {
             auto owner = vm;
             owner.push(this);
-            Operation op;
-            op.code = OpCode.boundedCount;
-            op.size = limit;
+            auto op = Operation(code: OpCode.boundedCount, size: limit);
             owner.run(op, 1);
             return op.size;
         }
 
+        /// Make the table read-only for scripts and for the host.
         void freeze()
         {
             auto owner = vm;
             owner.push(this);
-            Operation op;
-            op.code = OpCode.freeze;
-            owner.run(op, 1);
+            owner.run(OpCode.freeze, 1);
         }
 
+        /// Whether the key has a value.
         bool contains(K)(K key)
         {
             auto owner = vm;
-            auto budget = owner.beginBoundary();
-            scope (exit)
-                owner.conversion = budget;
-            auto base = lua_gettop(owner.state);
-            scope (exit)
-                lua_settop(owner.state, base);
+            auto access = owner.access();
             owner.push(this);
             owner.push(key);
-            Operation op;
-            op.code = OpCode.rawGet;
-            owner.run(op, 2);
-            return lua_type(owner.state, -1) != 0;
+            owner.run(OpCode.rawGet, 2);
+            return lua_type(owner.state, -1) != Tag.nil;
         }
 
+        /// Clear one key.
         void remove(K)(K key)
         {
             set(key, Value(null));
@@ -2323,35 +2445,21 @@ struct Ref(int kind) if (kind >= 6 && kind <= 10)
         TableEntry[] snapshot()(size_t maxEntries = size_t.max, size_t maxStringBytes = size_t.max)
         {
             auto owner = vm;
-            auto budget = owner.beginBoundary();
-            scope (exit)
-                owner.conversion = budget;
-            auto base = lua_gettop(owner.state);
-            scope (exit)
-                lua_settop(owner.state, base);
+            auto access = owner.access();
             owner.enterConversion();
             scope (exit)
                 owner.conversion.level--;
             owner.push(this);
-            owner.reserve();
-            lua_pushnil(owner.state);
+            immutable table = access.base + 1;
             TableEntry[] entries;
             scope (failure)
                 foreach (ref item; entries)
                     item.release();
-            while (true)
+            for (int at = owner.nextEntry(table, 0); at >= 0; at = owner.nextEntry(table, at))
             {
-                owner.reserve();
-                lua_pushvalue(owner.state, base + 1);
-                lua_insert(owner.state, -2);
-                Operation next;
-                next.code = OpCode.next;
-                owner.run(next, 2);
-                if (lua_gettop(owner.state) == base + 1)
-                    break;
                 require(entries.length < maxEntries, Failure.limit, "Raw table entry limit");
                 foreach (index; [-2, -1])
-                    if (lua_type(owner.state, index) == 5)
+                    if (lua_type(owner.state, index) == Tag.string)
                     {
                         size_t bytes = lua_objlen(owner.state, index);
                         require(bytes <= maxStringBytes, Failure.limit, "Raw table string budget");
@@ -2364,40 +2472,32 @@ struct Ref(int kind) if (kind >= 6 && kind <= 10)
                 item.key = owner.read!Value(-2);
                 item.value = owner.read!Value(-1);
                 entries ~= item;
-                lua_settop(owner.state, base + 2);
+                lua_settop(owner.state, table);
             }
             return entries;
         }
 
+        /// Copy the table into an associative array.
         T[K] snapshot(K, T)()
         {
             auto owner = vm;
-            auto budget = owner.beginBoundary();
-            scope (exit)
-                owner.conversion = budget;
+            auto access = owner.access();
             owner.push(this);
-            scope (exit)
-                lua_settop(owner.state, lua_gettop(owner.state) - 1);
             return owner.read!(T[K])(-1);
         }
 
+        /// Read one key as `T`.
         T get(T, K)(K key)
         {
             auto owner = vm;
-            auto budget = owner.beginBoundary();
-            scope (exit)
-                owner.conversion = budget;
-            auto base = lua_gettop(owner.state);
-            scope (exit)
-                lua_settop(owner.state, base);
+            auto access = owner.access();
             owner.push(this);
             owner.push(key);
-            Operation op;
-            op.code = OpCode.rawGet;
-            owner.run(op, 2);
+            owner.run(OpCode.rawGet, 2);
             return owner.read!T(-1);
         }
 
+        /// Write one key.
         void set(K, V)(K key, V value)
         {
             setValue!false(key, value);
@@ -2406,38 +2506,33 @@ struct Ref(int kind) if (kind >= 6 && kind <= 10)
         private void setValue(bool frozen, K, V)(K key, V value)
         {
             auto owner = vm;
-            auto budget = owner.beginBoundary();
-            scope (exit)
-                owner.conversion = budget;
-            auto base = lua_gettop(owner.state);
-            scope (exit)
-                lua_settop(owner.state, base);
+            auto access = owner.access();
             owner.push(this);
             owner.push(key);
             owner.marshal!frozen(value);
-            Operation op;
-            op.code = OpCode.rawSet;
-            owner.run(op, 3);
+            owner.run(OpCode.rawSet, 3);
         }
     }
-    static if (kind == 10)
+    static if (kind == Tag.buffer)
     {
         private ubyte[] view()
         {
             auto owner = vm;
             owner.push(this);
             scope (exit)
-                lua_settop(owner.state, lua_gettop(owner.state) - 1);
+                owner.pop();
             size_t n;
             auto ptr = cast(ubyte*) lua_tobuffer(owner.state, -1, &n);
             return ptr[0 .. n];
         }
 
+        /// Size in bytes.
         size_t length()
         {
             return view.length;
         }
 
+        /// Copy a range out.
         ubyte[] read(size_t offset, size_t count)
         {
             auto data = view;
@@ -2446,6 +2541,7 @@ struct Ref(int kind) if (kind >= 6 && kind <= 10)
             return data[offset .. offset + count].dup;
         }
 
+        /// Copy a range in.
         void write(size_t offset, const(ubyte)[] bytes)
         {
             auto data = view;
@@ -2455,6 +2551,7 @@ struct Ref(int kind) if (kind >= 6 && kind <= 10)
             data[offset .. offset + bytes.length] = bytes[];
         }
 
+        /// Copy everything out.
         ubyte[] copyBytes()
         {
             return read(0, length);
@@ -2462,11 +2559,13 @@ struct Ref(int kind) if (kind >= 6 && kind <= 10)
     }
 }
 
+/// One argument of a manual binding. It expires when the call returns.
 struct Borrowed
 {
     private CallContext frame;
     private int index;
 
+    /// Convert the argument. Handles in the result expire with the call.
     T read(T)()
     {
         require(frame !is null, Failure.invalidReference, "Empty borrowed value");
@@ -2481,6 +2580,7 @@ struct Borrowed
         return value;
     }
 
+    /// Convert the argument into handles that the caller releases.
     T retain(T)() if (ownsReferences!T)
     {
         require(frame !is null, Failure.invalidReference, "Empty borrowed value");
@@ -2489,33 +2589,44 @@ struct Borrowed
     }
 }
 
+/// Arguments and results of one call to a manual binding.
 final class CallContext
 {
     private VM owner;
     private ReferenceScope roots;
-    private bool open;
     private int count, results;
     private this(VM owner)
     {
         this.owner = owner;
         count = lua_gettop(owner.state);
         require(count <= owner.limits.arguments, Failure.limit, "Argument limit");
-        open = true;
+    }
+
+    /// Revoke the frame and the borrowed references that it handed out.
+    private void expire()
+    {
+        auto borrowed = roots;
+        roots = null;
+        owner = null;
+        if (borrowed)
+            borrowed.close();
     }
 
     private void check()
     {
         require(owner !is null, Failure.invalidReference, "Expired callback frame");
         owner.threadCheck();
-        require(open && owner.frame is this, Failure.invalidReference, "Expired callback frame");
+        require(owner.frame is this, Failure.invalidReference, "Expired callback frame");
     }
 
+    /// Number of arguments, including a receiver.
     @property int length()
     {
         check();
         return count;
     }
 
+    /// One argument, counted from zero.
     Borrowed argument(int index)
     {
         check();
@@ -2523,6 +2634,7 @@ final class CallContext
         return Borrowed(this, index + 1);
     }
 
+    /// Add one result. Use `transfer` for a fresh handle.
     void append(T)(T result)
     {
         check();
@@ -2533,80 +2645,83 @@ final class CallContext
 
 private final class PrintCallback : Callback
 {
-    import core.time : MonoTime;
-
-    private MonoTime start;
-    private uint messages;
+    private Rate messageRate, byteRate;
+    private Meter messages, bytes;
 
     this(VM vm)
     {
+        import core.time : seconds;
+
         owner = vm;
-        start = MonoTime.currTime;
+        with (vm.limits)
+        {
+            messageRate = Rate(logMessagesPerSecond, 1.seconds, logMessagesPerSecond);
+            byteRate = Rate(logBytesPerSecond, 1.seconds, logBytesPerSecond);
+        }
     }
 
     override int invoke()
     {
-        import std.conv : to;
-        import std.utf : validate;
-
         owner.effect();
-        auto now = MonoTime.currTime;
-        if ((now - start).total!"seconds" >= 1)
+        immutable now = MonoTime.currTime;
+        if (!messages.take(messageRate, now))
         {
-            start = now;
-            messages = 0;
+            ++owner.droppedMessages;
+            return 0;
         }
-        require(messages < owner.limits.logMessagesPerSecond, Failure.limit, "Log rate limit");
-        auto n = lua_gettop(owner.state);
-        require(n <= owner.limits.arguments, Failure.limit, "Log argument limit");
-        string line;
-        foreach (i; 1 .. n + 1)
+        auto line = format();
+        if (!bytes.take(byteRate, now, line.length))
         {
-            string part;
-            switch (lua_type(owner.state, i))
-            {
-            case 0:
-                part = "nil";
-                break;
-            case 1:
-                part = lua_toboolean(owner.state, i) ? "true" : "false";
-                break;
-            case 3:
-                part = lua_tonumberx(owner.state, i, null).to!string;
-                break;
-            case 5:
-                size_t size;
-                auto data = lua_tolstring(owner.state, i, &size);
-                require(size <= owner.limits.logMessageBytes, Failure.limit, "Log message limit");
-                part = data[0 .. size].idup;
-                try
-                {
-                    validate(part);
-                }
-                catch (Exception)
-                {
-                    part = "<bytes>";
-                }
-                break;
-            default:
-                part = "<value>";
-                break;
-            }
-            size_t separator = i > 1 ? 1 : 0;
-            require(part.length + separator <= owner.limits.logMessageBytes - line.length,
-                    Failure.limit, "Log message limit");
-            if (separator)
-                line ~= "\t";
-            line ~= part;
+            ++owner.droppedMessages;
+            return 0;
         }
-        require(line.length <= owner.limits.logTotalBytes - owner.loggedBytes,
-                Failure.limit, "Log volume limit");
         owner.loggedBytes += line.length;
-        owner.loggedMessages++;
-        messages++;
+        ++owner.loggedMessages;
         if (owner.logSink)
             owner.logSink(line);
         return 0;
+    }
+
+    private string format()
+    {
+        import std.array : appender;
+
+        auto line = appender!string;
+        immutable limit = owner.limits.logMessageBytes;
+        foreach (index; 1 .. lua_gettop(owner.state) + 1)
+        {
+            if (index > 1)
+                line ~= '\t';
+            line ~= describe(index, limit);
+            if (line[].length >= limit)
+                break;
+        }
+        return clip(line[], limit);
+    }
+
+    private const(char)[] describe(int index, size_t limit)
+    {
+        import std.utf : validate;
+
+        switch (lua_type(owner.state, index))
+        {
+        case Tag.nil:
+            return "nil";
+        case Tag.boolean:
+            return lua_toboolean(owner.state, index) ? "true" : "false";
+        case Tag.number:
+            return numberText(lua_tonumberx(owner.state, index, null));
+        case Tag.string:
+            size_t size;
+            auto text = clip(lua_tolstring(owner.state, index, &size)[0 .. size], limit);
+            try
+                validate(text);
+            catch (Exception)
+                return "<bytes>";
+            return text;
+        default:
+            return "<value>";
+        }
     }
 }
 
@@ -2626,17 +2741,11 @@ private final class ManualCallback : Callback
     {
         if (!contract.query)
             owner.effect();
-        require(owner.allowed(contract.capability), Failure.permission, "Missing capability");
+        require(owner.permits(contract.capability), Failure.permission, "Missing capability");
         auto frame = new CallContext(owner);
         owner.frame = frame;
         scope (exit)
-        {
-            frame.open = false;
-            if (frame.roots)
-                frame.roots.close();
-            frame.roots = null;
-            frame.owner = null;
-        }
+            frame.expire();
         int offset;
         if (receiver)
         {
@@ -2656,7 +2765,7 @@ private final class ManualCallback : Callback
                 }
                 else if (p.type.kind == TypeKind.singleton)
                 {
-                    if (lua_type(owner.state, cast(int) i + 1 + offset) != 5)
+                    if (lua_type(owner.state, cast(int) i + 1 + offset) != Tag.string)
                         return false;
                     size_t n;
                     auto data = lua_tolstring(owner.state, cast(int) i + 1 + offset, &n);
@@ -2726,7 +2835,7 @@ private final class Accessor(T, bool writing) : Callback
         static if (writing)
             owner.effect();
         auto self = owner.read!T(1);
-        require(lua_type(owner.state, 2) == 5, Failure.argument, "Expected member name");
+        require(lua_type(owner.state, 2) == Tag.string, Failure.argument, "Expected member name");
         size_t bytes;
         auto data = lua_tolstring(owner.state, 2, &bytes);
         require(bytes <= 128, Failure.argument, "Invalid member name");
@@ -2745,7 +2854,7 @@ private final class Accessor(T, bool writing) : Callback
                 {
                     alias original = MemberOwner!(T, name);
                     alias m = Member!(original, name);
-                    if (key == publicName!m && owner.allowed(requiredCapability!m))
+                    if (key == publicName!m && owner.permits(requiredCapability!m))
                     {
                         static if (!writing && (!isSomeFunction!m
                                 || (functionAttributes!m & FunctionAttribute.property)))
@@ -2779,12 +2888,12 @@ private final class Accessor(T, bool writing) : Callback
                             auto value = owner.read!(typeof(m))(3);
                             static if (ownsReferences!(typeof(m)))
                             {
-                                auto id = owner.identities[cast(void*) self];
                                 auto roots = new ReferenceScope(owner);
                                 visitControls(value, &roots.adopt);
-                                if (auto previous = publicName!m in owner.fieldRoots.get(id, null))
+                                auto entry = owner.identities[cast(void*) self] in owner.objects;
+                                if (auto previous = publicName!m in entry.fields)
                                     previous.close();
-                                owner.fieldRoots[id][publicName!m] = roots;
+                                entry.fields[publicName!m] = roots;
                             }
                             __traits(getMember, self, name) = value;
                             return 0;
@@ -2812,13 +2921,7 @@ private final class Accessor(T, bool writing) : Callback
                     auto frame = new CallContext(owner);
                     owner.frame = frame;
                     scope (exit)
-                    {
-                        if (frame.roots)
-                            frame.roots.close();
-                        frame.roots = null;
-                        frame.open = false;
-                        frame.owner = null;
-                    }
+                        frame.expire();
                     handler(frame);
                     require(frame.results == (writing ? 0 : 1), Failure.argument,
                             "Invalid property result");
@@ -2841,8 +2944,8 @@ private int rank(alias fn)(VM vm, int count, int offset)
         {
             alias Base = DispatchType!T;
             int index = cast(int) i + offset + 1;
-            auto tag = i < count ? lua_type(vm.state, index) : 0;
-            if (tag == 0)
+            auto tag = i < count ? lua_type(vm.state, index) : Tag.nil;
+            if (tag == Tag.nil)
             {
                 static if (!is(T == Nullable!U, U) && is(ParameterDefaults!fn[i] == void))
                     return -1;
@@ -2854,9 +2957,10 @@ private int rank(alias fn)(VM vm, int count, int offset)
                 static if (is(Base == class))
                 {
                     auto obj = mx_object(vm.state, index) in vm.objects;
-                    if (!obj || !cast(Base)*obj)
+                    if (!obj || !cast(Base) obj.instance)
                         return -1;
-                    for (auto actual = typeid(*obj); actual !is typeid(Base); actual = actual.base)
+                    for (auto actual = typeid(obj.instance); actual !is typeid(Base);
+                            actual = actual.base)
                         distance++;
                 }
                 static if (hasUDA!(Base, ScriptValue))
@@ -2954,7 +3058,7 @@ private final class TypedCallback(alias fn, Receiver = void,
         alias P = Parameters!fn;
         alias Defaults = ParameterDefaults!fn;
         static assert(variadicFunctionStyle!fn == Variadic.no, "Variadic binding needs an adapter");
-        require(owner.allowed(requiredCapability!fn), Failure.permission, "Missing capability");
+        require(owner.permits(requiredCapability!fn), Failure.permission, "Missing capability");
         static if (is(Receiver == void))
             enum offset = 0;
         else
@@ -3008,7 +3112,7 @@ private final class TypedCallback(alias fn, Receiver = void,
                 }
                 else static if (!is(Defaults[i] == void))
                 {
-                    if (count <= i || lua_type(owner.state, i + 1 + offset) == 0)
+                    if (count <= i || lua_type(owner.state, i + 1 + offset) == Tag.nil)
                         args[i] = Defaults[i];
                     else
                         args[i] = owner.read!T(i + 1 + offset);
@@ -3069,9 +3173,9 @@ private final class TypedCallback(alias fn, Receiver = void,
 
 private extern (C) int dispatchCallback(void* token, State* state, char* message, size_t size) nothrow
 {
+    auto cb = cast(Callback) token;
     try
     {
-        auto cb = cast(Callback) token;
         cb.owner.check();
         auto budget = cb.owner.beginBoundary();
         scope (exit)
@@ -3098,13 +3202,14 @@ private extern (C) int dispatchCallback(void* token, State* state, char* message
     {
         // Foreign exception messages can contain host paths or credentials.
         auto error = cast(LuauException) ex;
+        if (!error)
+            cb.owner.reportNative(ex);
         string source = error ? error.diagnostic.source : "";
         string trace = error ? error.diagnostic.trace : "";
         mx_failure_site(state, source.ptr, source.length, trace.ptr, trace.length);
-        string safe = error ? error.msg : "Native callback failed";
-        auto n = min(size - 1, safe.length);
-        message[0 .. n] = safe[0 .. n];
-        message[n] = 0;
+        auto safe = clip(error ? error.msg : "Native callback failed", size - 1);
+        message[0 .. safe.length] = safe[];
+        message[safe.length] = 0;
         return -1 - cast(int)(error ? error.diagnostic.kind : Failure.nativeFailure);
     }
     catch (Throwable)
@@ -3114,110 +3219,111 @@ private extern (C) int dispatchCallback(void* token, State* state, char* message
 }
 
 // DUB source dependencies inherit the consumer's -unittest switch.
-version (MeykolauTests)  : version (unittest)
+version (MeykolauTests)  : private __gshared VM fixture;
+private __gshared int exits;
+private string callbackResult(string input)
 {
-    private __gshared VM fixture;
-    private __gshared int exits;
-    private string callbackResult(string input)
+    scope (exit)
+        exits++;
+    if (input == "fail")
+        throw new Exception("expected failure");
+    return input ~ "!";
+}
+
+private string nested()
+{
+    scope (exit)
+        exits++;
+    return fixture.execute!string("return result('nested')", "inner");
+}
+
+unittest
+{
+    import std.exception : enforce, assertThrown;
+
+    auto baseline = mx_open(32 << 20, 0);
+    enforce(baseline !is null);
+    auto allocations = mx_attempts(baseline);
+    mx_close(baseline);
+    foreach (n; 1 .. allocations + 2)
     {
-        scope (exit)
-            exits++;
-        if (input == "fail")
-            throw new Exception("expected failure");
-        return input ~ "!";
+        auto handle = mx_open(32 << 20, n);
+        if (handle)
+            mx_close(handle);
     }
-
-    private string nested()
+    enforce(mx_open(1, 0) is null);
+    foreach (deadline; [Duration.zero, -1.msecs, Duration.max])
     {
-        scope (exit)
-            exits++;
-        return fixture.execute!string("return result('nested')", "inner");
+        VMOptions invalid;
+        invalid.limits.deadline = deadline;
+        assertThrown!LuauException(new VM(invalid));
     }
-
-    unittest
+    auto vm = new VM;
+    scope (exit)
+        vm.close();
+    fixture = vm;
+    scope (exit)
+        fixture = null;
+    vm.registerFunction!callbackResult("result");
+    vm.registerFunction!nested("nested");
+    auto chunk = compile("return nested()", "outer");
+    auto f = vm.load(chunk);
+    enforce(f.call!string() == "nested!" && exits == 2);
+    assertThrown!LuauException(vm.execute("result('fail')", "expected"));
+    enforce(exits == 3 && lua_gettop(vm.state) == 0);
+    assertThrown!LuauException(vm.execute("error({})", "object"));
+    foreach (ordinal; 1 .. 1000)
     {
-        import std.exception : enforce, assertThrown;
-        import std.conv : to;
-
-        auto baseline = mx_open(32 << 20, 0);
-        enforce(baseline !is null);
-        auto allocations = mx_attempts(baseline);
-        mx_close(baseline);
-        foreach (n; 1 .. allocations + 2)
-        {
-            auto handle = mx_open(32 << 20, n);
-            if (handle)
-                mx_close(handle);
-        }
-        enforce(mx_open(1, 0) is null);
-        auto vm = new VM;
+        auto trial = new VM;
         scope (exit)
-            vm.close();
-        fixture = vm;
+            trial.close();
+        auto start = mx_attempts(trial.state);
+        mx_fail(trial.state, start + ordinal);
+        try
+        {
+            trial.registerFunction!callbackResult("result");
+            enforce(trial.execute!string("return result(string.rep('a', 10000))",
+                    "oom").length == 10_001);
+        }
+        catch (LuauException)
+        {
+        }
+        if (trial.state)
+        {
+            enforce(lua_gettop(trial.state) == 0 && trial.liveRefs == 0);
+            if (mx_attempts(trial.state) < 1)
+                throw new Exception("allocator inactive");
+            if (ordinal > mx_attempts(trial.state) - start)
+                break;
+        }
+        enforce(ordinal < 999, "Fault sweep did not terminate");
+    }
+    foreach (i; 0 .. 200)
+    {
+        auto fresh = new VM;
         scope (exit)
-            fixture = null;
-        vm.registerFunction!callbackResult("result");
-        vm.registerFunction!nested("nested");
-        auto chunk = compile("return nested()", "outer");
-        auto f = vm.load(chunk);
-        enforce(f.call!string() == "nested!" && exits == 2);
-        assertThrown!LuauException(vm.execute("result('fail')", "expected"));
-        enforce(exits == 3 && lua_gettop(vm.state) == 0);
-        assertThrown!LuauException(vm.execute("error({})", "object"));
-        foreach (ordinal; 1 .. 1000)
+            fresh.close();
+        auto table = fresh.newTable();
+        auto aliasCopy = table;
+        foreach (j; 0 .. 10)
         {
-            auto trial = new VM;
-            scope (exit)
-                trial.close();
-            auto start = mx_attempts(trial.state);
-            mx_fail(trial.state, start + ordinal);
-            try
-            {
-                trial.registerFunction!callbackResult("result");
-                enforce(trial.execute!string("return result(string.rep('a', 10000))",
-                        "oom").length == 10_001);
-            }
-            catch (LuauException)
-            {
-            }
-            if (trial.state)
-            {
-                enforce(lua_gettop(trial.state) == 0 && trial.liveRefs == 0);
-                if (mx_attempts(trial.state) < 1)
-                    throw new Exception("allocator inactive");
-                if (ordinal > mx_attempts(trial.state) - start)
-                    break;
-            }
-            enforce(ordinal < 999, "Fault sweep did not terminate");
+            auto independent = table.retain();
+            independent.set("index", j);
+            enforce(table.get!int("index") == j);
+            independent.release();
         }
-        foreach (i; 0 .. 200)
-        {
-            auto fresh = new VM;
-            scope (exit)
-                fresh.close();
-            auto table = fresh.newTable();
-            auto aliasCopy = table;
-            foreach (j; 0 .. 10)
-            {
-                auto independent = table.retain();
-                independent.set("index", j);
-                enforce(table.get!int("index") == j);
-                independent.release();
-            }
-            table.release();
-            assertThrown!LuauException(aliasCopy.get!int("index"));
-            enforce(fresh.referenceCount == 0);
-        }
+        table.release();
+        assertThrown!LuauException(aliasCopy.get!int("index"));
+        enforce(fresh.referenceCount == 0);
     }
 }
 
 unittest
 {
     import std.exception : enforce, assertThrown;
-    import std.typecons : nullable;
 
     VMOptions options;
-    options.limits.deadlineMillis = 25;
+    options.limits.deadline = 25.msecs;
     auto vm = new VM(options);
     scope (exit)
         vm.close();
@@ -3279,44 +3385,41 @@ unittest
     enforce(rejected);
 }
 
-version (unittest)
+@ScriptClass(Ownership.scriptOwned)
+private class Sample
 {
-    @ScriptClass(Ownership.scriptOwned)
-    private class Sample
+    @Expose int size()
     {
-        @Expose int size()
-        {
-            return 7;
-        }
+        return 7;
     }
+}
 
-    private Sample createSample()
-    {
-        return new Sample;
-    }
+private Sample createSample()
+{
+    return new Sample;
+}
 
-    unittest
-    {
-        import std.exception : enforce;
+unittest
+{
+    import std.exception : enforce;
 
-        auto vm = new VM;
-        scope (exit)
-            vm.close();
-        vm.register!Sample();
-        vm.registerFunction!createSample("sample");
-        auto sample = vm.execute!Sample(
-                "local x = sample(); assert(x:size() == 7); return x", "ownership");
-        auto lease = vm.lease(sample);
-        vm.collect();
-        enforce(vm.stats.objects == 1);
-        lease.release();
-        lease.release();
-        enforce(vm.stats.objects == 0);
-        vm.execute("for i=1,2000 do sample() end", "transient");
-        GC.collect();
-        vm.collect();
-        enforce(vm.stats.objects == 0);
-    }
+    auto vm = new VM;
+    scope (exit)
+        vm.close();
+    vm.register!Sample();
+    vm.registerFunction!createSample("sample");
+    auto sample = vm.execute!Sample(
+            "local x = sample(); assert(x:size() == 7); return x", "ownership");
+    auto lease = vm.lease(sample);
+    vm.collect();
+    enforce(vm.stats.objects == 1);
+    lease.release();
+    lease.release();
+    enforce(vm.stats.objects == 0);
+    vm.execute("for i=1,2000 do sample() end", "transient");
+    GC.collect();
+    vm.collect();
+    enforce(vm.stats.objects == 0);
 }
 
 unittest
@@ -3398,17 +3501,18 @@ unittest
     vm.execute(q{
         assert(os == nil and io == nil and debug == nil and getfenv == nil)
         assert(setfenv == nil and loadstring == nil and newproxy == nil and collectgarbage == nil)
+        assert(gcinfo == nil and coroutine.finally == nil and table.foreach == nil and table.foreachi == nil)
         assert(not pcall(rawset, math, "abs", false))
         local obj = setmetatable({}, {__tostring = function() error("unexpected formatter") end})
         print(obj, 7)
         print("ok")
-        assert(not pcall(print, "too many"))
+        print("too many")
         local other = {}
         setmetatable(other,{__index = {ok = true}})
         assert(other.ok)
         localOnly = 1
     }, "sandbox");
-    enforce(logs == ["<value>\t7", "ok"]);
+    enforce(logs == ["<value>\t7", "ok"] && vm.stats.logDropped == 1);
     enforce(vm.execute!bool("return localOnly == nil", "isolated"));
     assertThrown!LuauException(vm.setGlobal("late", 1));
 }
@@ -3474,236 +3578,221 @@ unittest
     }
 }
 
-version (unittest)
+@ScriptClass(Ownership.hostOwned)
+private class OwnerTest
 {
-    @ScriptClass(Ownership.hostOwned)
-    private class OwnerTest
+    @Expose int value;
+}
+
+unittest
+{
+    import std.exception : enforce, assertThrown;
+
+    auto vm = new VM;
+    scope (exit)
+        vm.close();
+    vm.register!(OwnerTest, Sample)();
+    auto object = new OwnerTest;
+    vm.setGlobal("old", object);
+    vm.invalidate(object);
+    vm.setGlobal("newObject", new OwnerTest);
+    auto useOld = "local ok, err = pcall(function() return old.value end); return ok, tostring(err)";
+    enforce(!vm.execute!(Returns!(bool, string))(useOld, "stale")[0]);
+    vm.nextId = 1L << double.mant_dig;
+    auto fn = vm.execute!Function("return function(obj) return obj.value end", "limit");
+    assertThrown!LuauException(fn.call!int(new OwnerTest));
+    enforce(vm.stats.objects == 1);
+}
+
+private int delegate(int) escapedCallback;
+private int applyOne(int delegate(int) callback)
+{
+    escapedCallback = callback;
+    return callback(41);
+}
+
+unittest
+{
+    import std.exception : enforce, assertThrown;
+
+    auto vm = new VM;
+    scope (exit)
+        vm.close();
+    vm.registerFunction!applyOne("applyOne");
+    enforce(vm.execute!int("return applyOne(function(x) return x+1 end)", "callback") == 42);
+    assertThrown!LuauException(escapedCallback(0));
+    escapedCallback = null;
+    enforce(vm.referenceCount == 0);
+    assertThrown!LuauException(vm.execute("applyOne(function() error('no') end)", "nestedError"));
+    auto call = vm.execute!Function("return function(f) return f(7) end", "callHost");
+    scope (exit)
+        call.release();
+    int offset = 3;
+    enforce(call.call!int((int n) => n + offset) == 10);
+    vm.collect();
+}
+
+@ScriptClass(Ownership.hostOwned)
+private class Cycle
+{
+    Function callback;
+    @Expose int value;
+}
+
+unittest
+{
+    import std.exception : enforce;
+
+    auto vm = new VM;
+    scope (exit)
+        vm.close();
+    vm.register!Cycle();
+    auto cycle = new Cycle;
+    vm.setGlobal("cycle", cycle);
+    auto baseline = vm.referenceCount;
+    cycle.callback = vm.execute!Function(
+            "local x = cycle; return function() return x end", "cycle");
+    GC.collect();
+    vm.collect();
+    enforce(cycle.callback.call!Cycle() is cycle && vm.referenceCount == baseline + 1);
+    cycle.callback.release();
+    vm.invalidate(cycle);
+    vm.collect();
+    enforce(vm.referenceCount == baseline && vm.stats.objects == 0);
+    try
     {
-        @Expose int value;
+        vm.execute("local function inner() error({}) end; inner()", "trace.luau");
+        throw new Exception("Missing script error");
     }
-
-    unittest
+    catch (LuauException ex)
     {
-        import std.exception : enforce, assertThrown;
-
-        auto vm = new VM;
-        scope (exit)
-            vm.close();
-        vm.register!(OwnerTest, Sample)();
-        auto object = new OwnerTest;
-        vm.setGlobal("old", object);
-        vm.invalidate(object);
-        vm.setGlobal("newObject", new OwnerTest);
-        auto useOld = "local ok, err = pcall(function() return old.value end); return ok, tostring(err)";
-        enforce(!vm.execute!(Returns!(bool, string))(useOld, "stale")[0]);
-        vm.nextId = int.max;
-        auto fn = vm.execute!Function("return function(obj) return obj.value end", "limit");
-        assertThrown!LuauException(fn.call!int(new OwnerTest));
-        enforce(vm.stats.objects == 1);
+        enforce(ex.diagnostic.trace.canFind("trace.luau:1") && ex.diagnostic.source == "trace.luau");
     }
 }
 
-version (unittest)
+unittest
 {
-    private int delegate(int) escapedCallback;
-    private int applyOne(int delegate(int) callback)
-    {
-        escapedCallback = callback;
-        return callback(41);
-    }
+    import std.exception : enforce;
 
-    unittest
+    auto chunk = compile("local t = {}; for i=1,64 do t[i]=newObject() end; return t",
+            "object-sweep");
+    bool complete;
+    foreach (ordinal; 1 .. 1024)
     {
-        import std.exception : enforce, assertThrown;
-
         auto vm = new VM;
         scope (exit)
             vm.close();
-        vm.registerFunction!applyOne("applyOne");
-        enforce(vm.execute!int("return applyOne(function(x) return x+1 end)", "callback") == 42);
-        assertThrown!LuauException(escapedCallback(0));
-        escapedCallback = null;
-        enforce(vm.referenceCount == 0);
-        assertThrown!LuauException(vm.execute("applyOne(function() error('no') end)",
-                "nestedError"));
-        auto call = vm.execute!Function("return function(f) return f(7) end", "callHost");
-        scope (exit)
-            call.release();
-        int offset = 3;
-        enforce(call.call!int((int n) => n + offset) == 10);
-        vm.collect();
-    }
-}
-
-version (unittest)
-{
-    @ScriptClass(Ownership.hostOwned)
-    private class Cycle
-    {
-        Function callback;
-        @Expose int value;
-    }
-
-    unittest
-    {
-        import std.exception : enforce, assertThrown;
-
-        auto vm = new VM;
-        scope (exit)
-            vm.close();
-        vm.register!Cycle();
-        auto cycle = new Cycle;
-        vm.setGlobal("cycle", cycle);
+        vm.register!Sample();
+        vm.registerFunction!createSample("newObject");
+        vm.seal();
         auto baseline = vm.referenceCount;
-        cycle.callback = vm.execute!Function(
-                "local x = cycle; return function() return x end", "cycle");
-        GC.collect();
-        vm.collect();
-        enforce(cycle.callback.call!Cycle() is cycle && vm.referenceCount == baseline + 1);
-        cycle.callback.release();
-        vm.invalidate(cycle);
-        vm.collect();
-        enforce(vm.referenceCount == baseline && vm.stats.objects == 0);
+        auto target = mx_attempts(vm.state) + ordinal;
+        mx_fail(vm.state, target);
+        bool executed;
         try
         {
-            vm.execute("local function inner() error({}) end; inner()", "trace.luau");
-            throw new Exception("Missing script error");
+            auto fn = vm.load(chunk);
+            scope (exit)
+                fn.release();
+            auto result = fn.call!Table();
+            result.release();
+            executed = true;
         }
-        catch (LuauException ex)
+        catch (LuauException)
         {
-            enforce(ex.diagnostic.trace.canFind("trace.luau:1")
-                    && ex.diagnostic.source == "trace.luau");
+        }
+        auto eligible = mx_attempts(vm.state) >= target;
+        mx_fail(vm.state, 0);
+        vm.collect();
+        enforce(vm.stats.objects == 0 && vm.referenceCount == baseline && lua_gettop(vm.state) == 0);
+        if (!eligible)
+        {
+            enforce(executed);
+            complete = true;
+            break;
         }
     }
+    enforce(complete, "Object allocation fault sweep did not reach clean execution");
+}
 
-    unittest
+private int positions(Nullable!int first, int required, Nullable!int last, int amount = 4)
+{
+    return first.get(0) + required + last.get(0) + amount;
+}
+
+@ScriptClass(Ownership.scriptOwned)
+private class Guarded
+{
+    @Capability("modify") @Constructor this()
     {
-        import std.exception : enforce;
+    }
 
-        auto chunk = compile("local t = {}; for i=1,64 do t[i]=newObject() end; return t",
-                "object-sweep");
-        bool complete;
-        foreach (ordinal; 1 .. 1024)
-        {
-            auto vm = new VM;
-            scope (exit)
-                vm.close();
-            vm.register!Sample();
-            vm.registerFunction!createSample("newObject");
-            vm.seal();
-            auto baseline = vm.referenceCount;
-            auto target = mx_attempts(vm.state) + ordinal;
-            mx_fail(vm.state, target);
-            bool executed;
-            try
-            {
-                auto fn = vm.load(chunk);
-                scope (exit)
-                    fn.release();
-                auto result = fn.call!Table();
-                result.release();
-                executed = true;
-            }
-            catch (LuauException)
-            {
-            }
-            auto eligible = mx_attempts(vm.state) >= target;
-            mx_fail(vm.state, 0);
-            vm.collect();
-            enforce(vm.stats.objects == 0 && vm.referenceCount == baseline
-                    && lua_gettop(vm.state) == 0);
-            if (!eligible)
-            {
-                enforce(executed);
-                complete = true;
-                break;
-            }
-        }
-        enforce(complete, "Object allocation fault sweep did not reach clean execution");
+    @Capability("modify") @Expose int level;
+    @Capability("modify") @Expose int update()
+    {
+        return ++level;
+    }
+    // A principal capability is necessary for writes. The host additionally
+    // authorizes the particular resource on each invocation.
+    bool locked;
+    @Capability("modify") @Expose void setLevel(int value)
+    {
+        if (locked)
+            throw new LuauException(Failure.permission, "Resource locked");
+        level = value;
     }
 }
 
-version (unittest)
+unittest
 {
-    private int positions(Nullable!int first, int required, Nullable!int last, int amount = 4)
+    import std.exception : enforce;
+
+    foreach (privileged; [false, true])
     {
-        return first.get(0) + required + last.get(0) + amount;
-    }
-
-    @ScriptClass(Ownership.scriptOwned)
-    private class Guarded
-    {
-        @Capability("modify") @Constructor this()
+        VMOptions options;
+        if (privileged)
+            options.capabilities = ["modify"];
+        auto vm = new VM(options);
+        scope (exit)
+            vm.close();
+        vm.register!Guarded();
+        vm.exportType!Guarded("Guarded");
+        auto device = new Guarded;
+        device.locked = true;
+        vm.setGlobal("device", device);
+        Declaration manual;
+        manual.name = "adjust";
+        manual.type = apiType!int();
+        manual.kind = MemberKind.function_;
+        manual.capability = "modify";
+        vm.registerManual(manual, (CallContext c) { c.append(2); });
+        vm.registerFunction!positions("positions");
+        vm.execute(q{
+            assert(positions(nil,1) == 5 and positions(2,1,nil,nil) == 7)
+            assert(not pcall(positions, 1))
+            assert(not pcall(positions, nil,1,nil,nil,5))
+        }, "positions");
+        if (privileged)
         {
-        }
-
-        @Capability("modify") @Expose int level;
-        @Capability("modify") @Expose int update()
-        {
-            return ++level;
-        }
-        // A principal capability is necessary for writes. The host additionally
-        // authorizes the particular resource on each invocation.
-        bool locked;
-        @Capability("modify") @Expose void setLevel(int value)
-        {
-            if (locked)
-                throw new LuauException(Failure.permission, "Resource locked");
-            level = value;
-        }
-    }
-
-    unittest
-    {
-        import std.exception : enforce, assertThrown;
-
-        foreach (privileged; [false, true])
-        {
-            VMOptions options;
-            if (privileged)
-                options.capabilities = ["modify"];
-            auto vm = new VM(options);
-            scope (exit)
-                vm.close();
-            vm.register!Guarded();
-            vm.exportType!Guarded("Guarded");
-            auto device = new Guarded;
-            device.locked = true;
-            vm.setGlobal("device", device);
-            Declaration manual;
-            manual.name = "adjust";
-            manual.type = apiType!int();
-            manual.kind = MemberKind.function_;
-            manual.capability = "modify";
-            vm.registerManual(manual, (CallContext c) { c.append(2); });
-            vm.registerFunction!positions("positions");
             vm.execute(q{
-                assert(positions(nil,1) == 5 and positions(2,1,nil,nil) == 7)
-                assert(not pcall(positions, 1))
-                assert(not pcall(positions, nil,1,nil,nil,5))
-            }, "positions");
-            if (privileged)
-            {
-                vm.execute(q{
-                    local update = device.update
-                    assert(update(device) == 1 and adjust() == 2)
-                    local set = device.setLevel
-                    assert(not pcall(set,device,7) and device.level == 1)
-                    assert(not pcall(update,{}))
-                    assert(Guarded.new().level == 0)
-                }, "allowed");
-            }
-            else
-            {
-                enforce(!vm.definitions.canFind("update"));
-                vm.execute(q{
-                    assert(Guarded.new == nil and adjust == nil)
-                    assert(not pcall(function() return device.update end))
-                    assert(not pcall(function() device.level = 4 end))
-                    assert(not pcall(function() return device.level end))
-                    assert(not pcall(rawset, Guarded, "new", function() end))
-                }, "denied");
-            }
+                local update = device.update
+                assert(update(device) == 1 and adjust() == 2)
+                local set = device.setLevel
+                assert(not pcall(set,device,7) and device.level == 1)
+                assert(not pcall(update,{}))
+                assert(Guarded.new().level == 0)
+            }, "allowed");
+        }
+        else
+        {
+            enforce(!vm.definitions.canFind("update"));
+            vm.execute(q{
+                assert(Guarded.new == nil and adjust == nil)
+                assert(not pcall(function() return device.update end))
+                assert(not pcall(function() device.level = 4 end))
+                assert(not pcall(function() return device.level end))
+                assert(not pcall(rawset, Guarded, "new", function() end))
+            }, "denied");
         }
     }
 }
@@ -3755,61 +3844,58 @@ unittest
     enforce(!table.contains("x"));
 }
 
-version (unittest)
+@ScriptClass(Ownership.hostOwned) private abstract class AbstractMeter
 {
-    @ScriptClass(Ownership.hostOwned) private abstract class AbstractMeter
-    {
-        @Expose @Capability("read") abstract int read();
-    }
+    @Expose @Capability("read") abstract int read();
+}
 
-    @ScriptClass(Ownership.hostOwned) private class DerivedMeter : AbstractMeter
+@ScriptClass(Ownership.hostOwned) private class DerivedMeter : AbstractMeter
+{
+    override int read()
     {
-        override int read()
-        {
-            return 42;
-        }
+        return 42;
     }
+}
 
-    private class HiddenMeter : DerivedMeter
-    {
-    }
+private class HiddenMeter : DerivedMeter
+{
+}
 
-    unittest
-    {
-        import std.exception : enforce, assertThrown;
+unittest
+{
+    import std.exception : enforce, assertThrown;
 
-        VMOptions options;
-        options.capabilities = ["read"];
-        auto vm = new VM(options);
-        scope (exit)
-            vm.close();
-        vm.register!(DerivedMeter, AbstractMeter)();
-        vm.exportType!AbstractMeter("Meter");
-        vm.setGlobal("meter", new DerivedMeter);
-        auto read = vm.execute!Function(q{
-            assert(Meter.new == nil)
-            local read = meter.read
-            assert(read(meter) == 42 and not pcall(read,{}))
-            return read
-        }, "abstract");
-        scope (exit)
-            read.release();
-        AbstractMeter hidden = new HiddenMeter;
-        assertThrown!LuauException(read.call!int(hidden));
-        auto second = new VM(options);
-        scope (exit)
-            second.close();
-        second.register!(AbstractMeter, DerivedMeter)();
-        second.exportType!AbstractMeter("Meter");
-        second.setGlobal("meter", new DerivedMeter);
-        enforce(vm.dumpApi == second.dumpApi && vm.definitions == second.definitions);
-        auto broken = new VM(options);
-        scope (exit)
-            broken.close();
-        broken.register!DerivedMeter();
-        assertThrown!LuauException(broken.seal());
-        enforce(broken.phase == Phase.closed);
-    }
+    VMOptions options;
+    options.capabilities = ["read"];
+    auto vm = new VM(options);
+    scope (exit)
+        vm.close();
+    vm.register!(DerivedMeter, AbstractMeter)();
+    vm.exportType!AbstractMeter("Meter");
+    vm.setGlobal("meter", new DerivedMeter);
+    auto read = vm.execute!Function(q{
+        assert(Meter.new == nil)
+        local read = meter.read
+        assert(read(meter) == 42 and not pcall(read,{}))
+        return read
+    }, "abstract");
+    scope (exit)
+        read.release();
+    AbstractMeter hidden = new HiddenMeter;
+    assertThrown!LuauException(read.call!int(hidden));
+    auto second = new VM(options);
+    scope (exit)
+        second.close();
+    second.register!(AbstractMeter, DerivedMeter)();
+    second.exportType!AbstractMeter("Meter");
+    second.setGlobal("meter", new DerivedMeter);
+    enforce(vm.dumpApi == second.dumpApi && vm.definitions == second.definitions);
+    auto broken = new VM(options);
+    scope (exit)
+        broken.close();
+    broken.register!DerivedMeter();
+    assertThrown!LuauException(broken.seal());
+    enforce(broken.phase == Phase.closed);
 }
 
 unittest
@@ -3856,7 +3942,7 @@ unittest
         scope (exit)
             fn.release();
         auto base = vm.referenceCount;
-        auto target = vm.growthAttempts + ordinal;
+        auto target = vm.stats.growthAttempts + ordinal;
         auto before = exits;
         vm.failGrowth(target);
         bool succeeded;
@@ -3866,15 +3952,15 @@ unittest
             succeeded = message == "Native callback failed";
             // The second pcall catches allocation failure while raising the
             // tagged host error. Luau supplies its permanent OOM string.
-            enforce(succeeded || (vm.growthAttempts >= target
+            enforce(succeeded || (vm.stats.growthAttempts >= target
                     && message == "not enough memory"), message);
         }
         catch (LuauException ex)
         {
-            enforce(vm.growthAttempts >= target && (ex.diagnostic.kind == Failure.limit
+            enforce(vm.stats.growthAttempts >= target && (ex.diagnostic.kind == Failure.limit
                     || ex.diagnostic.kind == Failure.runtime), ex.msg);
         }
-        bool hit = vm.growthAttempts >= target;
+        bool hit = vm.stats.growthAttempts >= target;
         vm.failGrowth(0);
         enforce(vm.referenceCount == base && lua_gettop(vm.state) == 0 && exits - before <= 1);
         if (!hit)
@@ -3941,33 +4027,30 @@ unittest
     enforce(!vm.stats.objects);
 }
 
-version (unittest)
+@Expose private int specificity(AbstractMeter x)
 {
-    @Expose private int specificity(AbstractMeter x)
-    {
-        return 1;
-    }
+    return 1;
+}
 
-    @Expose private int specificity(DerivedMeter x)
-    {
-        return 2;
-    }
+@Expose private int specificity(DerivedMeter x)
+{
+    return 2;
+}
 
-    unittest
-    {
-        import std.exception : enforce, assertThrown;
+unittest
+{
+    import std.exception : enforce, assertThrown;
 
-        VMOptions options;
-        options.capabilities = ["read"];
-        auto vm = new VM(options);
-        scope (exit)
-            vm.close();
-        vm.register!(AbstractMeter, DerivedMeter)();
-        vm.registerFunction!specificity("specificity");
-        vm.setGlobal("derived", new DerivedMeter);
-        enforce(vm.execute!int("return specificity(derived)", "specificity") == 2);
-        assertThrown!LuauException(vm.execute("specificity({},1)", "extra"));
-    }
+    VMOptions options;
+    options.capabilities = ["read"];
+    auto vm = new VM(options);
+    scope (exit)
+        vm.close();
+    vm.register!(AbstractMeter, DerivedMeter)();
+    vm.registerFunction!specificity("specificity");
+    vm.setGlobal("derived", new DerivedMeter);
+    enforce(vm.execute!int("return specificity(derived)", "specificity") == 2);
+    assertThrown!LuauException(vm.execute("specificity({},1)", "extra"));
 }
 
 unittest
@@ -4023,41 +4106,37 @@ unittest
     }, "configuration") == 4);
 }
 
-version (unittest)
+// Deliberately outside the production marshaller. Public APIs cannot create this tag.
+private extern (C) void lua_pushlightuserdatatagged(State*, void*, int) nothrow @nogc;
+unittest
 {
-    // Deliberately outside the production marshaller. Public APIs cannot create this tag.
-    private extern (C) void lua_pushlightuserdatatagged(State*, void*, int) nothrow @nogc;
-    unittest
-    {
-        import std.exception : enforce;
+    import std.exception : enforce;
 
-        auto vm = new VM;
-        scope (exit)
-            vm.close();
-        vm.register!DerivedMeter();
-        vm.reserve();
-        lua_pushlightuserdatatagged(vm.state, null, 0);
-        scope (exit)
-            lua_settop(vm.state, 0);
-        foreach (probe; [
-            delegate{ vm.read!DerivedMeter(-1); }, delegate{
-                vm.read!Value(-1);
-            }
-        ])
+    auto vm = new VM;
+    scope (exit)
+        vm.close();
+    vm.register!DerivedMeter();
+    vm.reserve();
+    lua_pushlightuserdatatagged(vm.state, null, 0);
+    scope (exit)
+        lua_settop(vm.state, 0);
+    foreach (probe; [
+        delegate{ vm.read!DerivedMeter(-1); }, delegate{ vm.read!Value(-1); }
+    ])
+    {
+        try
         {
-            try
-            {
-                probe();
-                throw new Exception("Unexpected lightuserdata conversion");
-            }
-            catch (LuauException ex)
-            {
-                enforce(ex.diagnostic.kind == Failure.argument
-                        || ex.diagnostic.kind == Failure.invalidReference);
-            }
+            probe();
+            throw new Exception("Unexpected lightuserdata conversion");
+        }
+        catch (LuauException ex)
+        {
+            enforce(ex.diagnostic.kind == Failure.argument
+                    || ex.diagnostic.kind == Failure.invalidReference);
         }
     }
 }
+
 unittest
 {
     import std.exception : enforce, assertThrown;
@@ -4067,7 +4146,7 @@ unittest
     options.limits.callbacks = 2;
     options.limits.arguments = 2;
     options.limits.results = 1;
-    options.limits.logTotalBytes = 3;
+    options.limits.logBytesPerSecond = 3;
     auto vm = new VM(options);
     scope (exit)
         vm.close();
@@ -4085,46 +4164,43 @@ unittest
         assert(not pcall(two))
         assert(not pcall(print,1,2,3))
         print("abc")
-        assert(not pcall(print,"d"))
+        print("defg")
     }, "quotas");
-    enforce(vm.referenceCount == 0 && vm.stats.logBytes == 3 && vm.stats.logMessages == 1);
+    enforce(vm.referenceCount == 0 && vm.stats.logBytes == 3
+            && vm.stats.logMessages == 1 && vm.stats.logDropped == 1);
 }
 
-version (unittest)
+@ScriptClass(Ownership.hostOwned) private class BufferOwner
 {
-    @ScriptClass(Ownership.hostOwned) private class BufferOwner
-    {
-        @Expose Buffer[] data;
-    }
+    @Expose Buffer[] data;
+}
 
-    unittest
-    {
-        import std.exception : assertThrown, enforce;
+unittest
+{
+    import std.exception : assertThrown, enforce;
 
-        auto vm = new VM;
-        scope (exit)
-            vm.close();
-        vm.register!BufferOwner();
-        auto holder = new BufferOwner;
-        vm.setGlobal("holder", holder);
-        auto script = vm.load(compile("holder.data = {buffer.create(3),buffer.create(5)}",
-                "fields"));
-        scope (exit)
-            script.release();
-        auto baseline = vm.referenceCount;
-        script.call();
-        auto old = holder.data[0];
-        auto saved = old.retain();
-        scope (exit)
-            saved.release();
-        holder.data[0] = saved; // host replaces a library-owned slot with an independent retention
-        script.call();
-        enforce(vm.referenceCount == baseline + 3 && holder.data[1].length == 5);
-        assertThrown!LuauException(old.length);
-        vm.invalidate(holder);
-        enforce(vm.referenceCount == baseline + 1 && saved.length == 3);
-        assertThrown!LuauException(holder.data[1].length);
-    }
+    auto vm = new VM;
+    scope (exit)
+        vm.close();
+    vm.register!BufferOwner();
+    auto holder = new BufferOwner;
+    vm.setGlobal("holder", holder);
+    auto script = vm.load(compile("holder.data = {buffer.create(3),buffer.create(5)}", "fields"));
+    scope (exit)
+        script.release();
+    auto baseline = vm.referenceCount;
+    script.call();
+    auto old = holder.data[0];
+    auto saved = old.retain();
+    scope (exit)
+        saved.release();
+    holder.data[0] = saved; // host replaces a library-owned slot with an independent retention
+    script.call();
+    enforce(vm.referenceCount == baseline + 3 && holder.data[1].length == 5);
+    assertThrown!LuauException(old.length);
+    vm.invalidate(holder);
+    enforce(vm.referenceCount == baseline + 1 && saved.length == 3);
+    assertThrown!LuauException(holder.data[1].length);
 }
 
 unittest
@@ -4183,159 +4259,155 @@ unittest
     enforce(vm.referenceCount == 1);
 }
 
-version (unittest)
+private string selectedOverload(string secret)
 {
-    private string selectedOverload(string secret)
+    return secret;
+}
+
+@Expose private int selectedOverload(int value)
+{
+    return value;
+}
+
+unittest
+{
+    import std.exception : enforce;
+
+    auto vm = new VM;
+    scope (exit)
+        vm.close();
+    vm.registerFunction!selectedOverload("selected");
+    vm.execute("assert(selected(42) == 42 and not pcall(selected,'hidden'))", "selection");
+    enforce(!vm.definitions.canFind("secret"));
+}
+
+unittest
+{
+    import std.exception : enforce, assertThrown;
+
+    VMOptions options;
+    options.limits.references = 16;
+    auto vm = new VM(options);
+    scope (exit)
+        vm.close();
+    auto other = new VM;
+    scope (exit)
+        other.close();
+    auto foreign = other.newTable();
+    scope (exit)
+        foreign.release();
+    Buffer last;
+    auto sharedValue = vm.newBuffer(1);
+    scope (exit)
+        sharedValue.release();
+    vm.registerDelegate("bytes", () {
+        last = vm.newBuffer(4);
+        return transfer(last);
+    });
+    vm.registerDelegate("sharedBytes", () => sharedValue);
+    vm.registerDelegate("pairsOfBytes", () {
+        auto owned = sharedValue.retain();
+        return transfer(Returns!(Buffer, Buffer[])(owned, [owned, owned]));
+    });
+    Declaration manual;
+    manual.kind = MemberKind.function_;
+    manual.name = "makePair";
+    manual.type = ApiType(TypeKind.pack, "", [
+        ApiType.record(null), apiType!(int delegate())()
+    ]);
+    vm.registerManual(manual, (CallContext frame) {
+        auto table = vm.newTable();
+        scope (failure)
+            table.release();
+        auto fn = vm.bind(delegate int() { return 42; });
+        frame.append(transfer(Returns!(Table, Function)(table, fn)));
+    });
+    Declaration dynamicResult;
+    dynamicResult.name = "dynamicResult";
+    dynamicResult.kind = MemberKind.function_;
+    dynamicResult.type = ApiType(TypeKind.primitive, "unknown");
+    vm.registerManual(dynamicResult, (CallContext frame) {
+        frame.append(transfer(Value(vm.newTable())));
+    });
+    vm.registerDelegate("maybe", () {
+        Nullable!(Buffer[string]) optional;
+        optional = ["value": vm.newBuffer(3)];
+        return transfer(optional);
+    });
+    manual.name = "invalidPair";
+    vm.registerManual(manual, (CallContext frame) {
+        frame.append(transfer(Returns!(Buffer, Table)(vm.newBuffer(1), foreign)));
+    });
+    manual.name = "shortPair";
+    vm.registerManual(manual, (CallContext frame) { frame.append(1); });
+    vm.collect();
+    auto before = vm.stats;
+    vm.execute(q{
+        for i=1,256 do
+            assert(buffer.len(bytes()) == 4 and buffer.len(sharedBytes()) == 1)
+            local a, b = pairsOfBytes()
+            assert(rawequal(a,b[1]) and rawequal(b[1],b[2]))
+            assert(type(dynamicResult()) == "table" and buffer.len(maybe().value) == 3)
+            local t,f = makePair()
+            assert(type(t) == "table" and f() == 42)
+            assert(not pcall(invalidPair))
+        end
+        assert(not pcall(shortPair))
+    }, "transfer");
+    vm.collect();
+    enforce(vm.referenceCount == before.references
+            && vm.stats.callbacks == before.callbacks && vm.stats.nativeBytes == before.nativeBytes);
+    assertThrown!LuauException(last.length);
+    enforce(sharedValue.length == 1 && !foreign.contains("x"));
+}
+
+unittest
+{
+    import std.exception : enforce, assertThrown;
+
+    VMOptions options;
+    options.limits.copyBytes = 32;
+    auto vm = new VM(options);
+    scope (exit)
+        vm.close();
+    auto limit = vm.bind(delegate size_t(string a, string b) {
+        return a.length + b.length;
+    });
+    scope (exit)
+        limit.release();
+    auto inner = vm.bind(delegate size_t(string a) { return a.length; });
+    scope (exit)
+        inner.release();
+    auto nestedBudget = vm.bind((string a) => inner.call!size_t(a));
+    scope (exit)
+        nestedBudget.release();
+    string text = "abcdefghijklmnopqrst";
+    try
     {
-        return secret;
+        limit.call!int(text, text);
+        enforce(false);
     }
-
-    @Expose private int selectedOverload(int value)
+    catch (LuauException ex)
     {
-        return value;
+        enforce(ex.diagnostic.kind == Failure.limit);
     }
-
-    unittest
-    {
-        import std.exception : enforce;
-
-        auto vm = new VM;
-        scope (exit)
-            vm.close();
-        vm.registerFunction!selectedOverload("selected");
-        vm.execute("assert(selected(42) == 42 and not pcall(selected,'hidden'))", "selection");
-        enforce(!vm.definitions.canFind("secret"));
-    }
-
-    unittest
-    {
-        import std.exception : enforce, assertThrown;
-
-        VMOptions options;
-        options.limits.references = 16;
-        auto vm = new VM(options);
-        scope (exit)
-            vm.close();
-        auto other = new VM;
-        scope (exit)
-            other.close();
-        auto foreign = other.newTable();
-        scope (exit)
-            foreign.release();
-        Buffer last;
-        auto sharedValue = vm.newBuffer(1);
-        scope (exit)
-            sharedValue.release();
-        vm.registerDelegate("bytes", () {
-            last = vm.newBuffer(4);
-            return transfer(last);
-        });
-        vm.registerDelegate("sharedBytes", () => sharedValue);
-        vm.registerDelegate("pairsOfBytes", () {
-            auto owned = sharedValue.retain();
-            return transfer(Returns!(Buffer, Buffer[])(owned, [owned, owned]));
-        });
-        Declaration manual;
-        manual.kind = MemberKind.function_;
-        manual.name = "makePair";
-        manual.type = ApiType(TypeKind.pack, "", [
-            ApiType.record(null), apiType!(int delegate())()
-        ]);
-        vm.registerManual(manual, (CallContext frame) {
-            auto table = vm.newTable();
-            scope (failure)
-                table.release();
-            auto fn = vm.bind(delegate int() { return 42; });
-            frame.append(transfer(Returns!(Table, Function)(table, fn)));
-        });
-        Declaration dynamicResult;
-        dynamicResult.name = "dynamicResult";
-        dynamicResult.kind = MemberKind.function_;
-        dynamicResult.type = ApiType(TypeKind.primitive, "unknown");
-        vm.registerManual(dynamicResult, (CallContext frame) {
-            frame.append(transfer(Value(vm.newTable())));
-        });
-        vm.registerDelegate("maybe", () {
-            Nullable!(Buffer[string]) optional;
-            optional = ["value": vm.newBuffer(3)];
-            return transfer(optional);
-        });
-        manual.name = "invalidPair";
-        vm.registerManual(manual, (CallContext frame) {
-            frame.append(transfer(Returns!(Buffer, Table)(vm.newBuffer(1), foreign)));
-        });
-        manual.name = "shortPair";
-        vm.registerManual(manual, (CallContext frame) { frame.append(1); });
-        vm.collect();
-        auto before = vm.stats;
-        vm.execute(q{
-            for i=1,256 do
-                assert(buffer.len(bytes()) == 4 and buffer.len(sharedBytes()) == 1)
-                local a, b = pairsOfBytes()
-                assert(rawequal(a,b[1]) and rawequal(b[1],b[2]))
-                assert(type(dynamicResult()) == "table" and buffer.len(maybe().value) == 3)
-                local t,f = makePair()
-                assert(type(t) == "table" and f() == 42)
-                assert(not pcall(invalidPair))
-            end
-            assert(not pcall(shortPair))
-        }, "transfer");
-        vm.collect();
-        enforce(vm.referenceCount == before.references
-                && vm.stats.callbacks == before.callbacks
-                && vm.stats.nativeBytes == before.nativeBytes);
-        assertThrown!LuauException(last.length);
-        enforce(sharedValue.length == 1 && !foreign.contains("x"));
-    }
-
-    unittest
-    {
-        import std.exception : enforce, assertThrown;
-
-        VMOptions options;
-        options.limits.copyBytes = 32;
-        auto vm = new VM(options);
-        scope (exit)
-            vm.close();
-        auto limit = vm.bind(delegate size_t(string a, string b) {
-            return a.length + b.length;
-        });
-        scope (exit)
-            limit.release();
-        auto inner = vm.bind(delegate size_t(string a) { return a.length; });
-        scope (exit)
-            inner.release();
-        auto nestedBudget = vm.bind((string a) => inner.call!size_t(a));
-        scope (exit)
-            nestedBudget.release();
-        string text = "abcdefghijklmnopqrst";
-        try
-        {
-            limit.call!int(text, text);
-            enforce(false);
-        }
-        catch (LuauException ex)
-        {
-            enforce(ex.diagnostic.kind == Failure.limit);
-        }
-        enforce(nestedBudget.call!int(text) == 20);
-        Borrowed saved;
-        Table expired, kept;
-        Declaration d;
-        d.kind = MemberKind.function_;
-        d.name = "manualTable";
-        d.parameters = [Parameter("t", ApiType.record(null))];
-        vm.registerManual(d, (CallContext c) {
-            saved = c.argument(0);
-            expired = saved.read!Table;
-            kept = expired.retain();
-        });
-        vm.execute("manualTable({answer=42})", "borrow");
-        assertThrown!LuauException(expired.contains("answer"));
-        assertThrown!LuauException(saved.read!Table);
-        enforce(kept.get!int("answer") == 42);
-        kept.release();
-    }
+    enforce(nestedBudget.call!int(text) == 20);
+    Borrowed saved;
+    Table expired, kept;
+    Declaration d;
+    d.kind = MemberKind.function_;
+    d.name = "manualTable";
+    d.parameters = [Parameter("t", ApiType.record(null))];
+    vm.registerManual(d, (CallContext c) {
+        saved = c.argument(0);
+        expired = saved.read!Table;
+        kept = expired.retain();
+    });
+    vm.execute("manualTable({answer=42})", "borrow");
+    assertThrown!LuauException(expired.contains("answer"));
+    assertThrown!LuauException(saved.read!Table);
+    enforce(kept.get!int("answer") == 42);
+    kept.release();
 }
 
 unittest
@@ -4357,7 +4429,7 @@ unittest
         scope (exit)
             trial.release();
         auto roots = vm.referenceCount;
-        auto target = vm.growthAttempts + ordinal;
+        auto target = vm.stats.growthAttempts + ordinal;
         vm.failGrowth(target);
         bool success;
         try
@@ -4369,10 +4441,10 @@ unittest
         }
         catch (LuauException ex)
         {
-            enforce(vm.growthAttempts >= target && (ex.diagnostic.kind == Failure.limit
+            enforce(vm.stats.growthAttempts >= target && (ex.diagnostic.kind == Failure.limit
                     || ex.diagnostic.kind == Failure.runtime), ex.msg);
         }
-        bool hit = vm.growthAttempts >= target;
+        bool hit = vm.stats.growthAttempts >= target;
         vm.failGrowth(0);
         enforce(vm.referenceCount == roots && lua_gettop(vm.state) == 0);
         enforce(vm.execute!int("return 42", "recovery") == 42);
@@ -4386,147 +4458,139 @@ unittest
     enforce(finished);
 }
 
-version (unittest)
+@ScriptClass(Ownership.hostOwned) @ScriptName("Nominal") private class LeftType
 {
-    @ScriptClass(Ownership.hostOwned) @ScriptName("Nominal") private class LeftType
+}
+
+@ScriptClass(Ownership.hostOwned) @ScriptName("Nominal") private class RightType
+{
+}
+
+unittest
+{
+    import std.exception : enforce;
+
+    ApiRegistry registry;
+    registry.register!LeftType();
+    auto saved = registry.definitions();
+    try
     {
+        registry.register!RightType();
+        enforce(false);
     }
-
-    @ScriptClass(Ownership.hostOwned) @ScriptName("Nominal") private class RightType
+    catch (LuauException ex)
     {
+        enforce(ex.msg == "Duplicate type name");
     }
-
-    unittest
+    enforce(registry.definitions() == saved);
+    auto vm = new VM;
+    scope (exit)
+        vm.close();
+    foreach (i; 0 .. 24)
     {
-        import std.exception : enforce;
-
-        ApiRegistry registry;
-        registry.register!LeftType();
-        auto saved = registry.definitions();
         try
         {
-            registry.register!RightType();
+            vm.execute("error(string.rep(string.char(255),300))", "bytes");
             enforce(false);
         }
         catch (LuauException ex)
         {
-            enforce(ex.msg == "Duplicate type name");
+            checkText(ex.msg);
+            enforce(ex.diagnostic.kind == Failure.runtime && ex.msg.length <= 3 * 255);
         }
-        enforce(registry.definitions() == saved);
-        auto vm = new VM;
-        scope (exit)
-            vm.close();
-        foreach (i; 0 .. 24)
-        {
-            try
-            {
-                vm.execute("error(string.rep(string.char(255),300))", "bytes");
-                enforce(false);
-            }
-            catch (LuauException ex)
-            {
-                checkText(ex.msg);
-                enforce(ex.diagnostic.kind == Failure.runtime && ex.msg.length <= 3 * 255);
-            }
-        }
-        enforce(vm.execute!int("return 17", "healthy") == 17);
+    }
+    enforce(vm.execute!int("return 17", "healthy") == 17);
+}
+
+@ScriptClass(Ownership.scriptOwned) private final class Reading : NominalObject
+{
+    VM origin;
+    VM bindingVM()
+    {
+        return origin;
+    }
+
+    ulong key;
+    double number = 0;
+    ulong bindingKey() const nothrow @nogc
+    {
+        return key;
+    }
+
+    string bindingType()
+    {
+        return "AnalogReading";
+    }
+
+    @Expose @Capability("calibrate") int calibrate()
+    {
+        return 42;
     }
 }
 
-version (unittest)
+unittest
 {
-    @ScriptClass(Ownership.scriptOwned) private final class Reading : NominalObject
+    import std.exception : enforce;
+
+    VMOptions options;
+    options.limits.objects = 16;
+    auto vm = new VM(options);
+    scope (exit)
+        vm.close();
+    vm.register!Reading();
+    vm.registerShape!Reading("Reading", "", null);
+    Declaration level;
+    level.name = "level";
+    level.kind = MemberKind.property;
+    level.type = apiType!double;
+    level.writable = true;
+    vm.registerShape!Reading("AnalogReading", "Reading", [
+        ManualBinding(level, (c) { c.append(c.argument(0).read!Reading.number); }, (c) {
+            c.argument(0).read!Reading.number = c.argument(2).read!double;
+        })
+    ]);
+    Declaration invalid = Declaration("invalid", ApiType.named("AnalogReading"));
+    invalid.kind = MemberKind.function_;
+    vm.registerNamespace("samples", [
+        ManualBinding(invalid, (frame) { frame.append(1); })
+    ]);
+    auto current = new Reading;
+    current.origin = vm;
+    current.key = 1;
+    vm.setNominalGlobal("reading", current);
+    vm.registerDelegate("copyReading", () => current);
+    vm.execute("reading.level = 7; assert(({[reading]=true})[copyReading()] and reading.level == 7 and not pcall(function() return reading.calibrate end))",
+            "reading");
+    vm.execute("local ok,e=pcall(samples.invalid); assert(not ok and string.find(tostring(e),'Invalid nominal result',1,true))",
+            "result");
+    auto baseline = vm.stats;
+    auto read = vm.execute!Function("return function(x) return x.level end", "read");
+    scope (exit)
+        read.release();
+    foreach (i; 2 .. 130)
     {
-        VM origin;
-        VM bindingVM()
-        {
-            return origin;
-        }
-
-        ulong key;
-        double number = 0;
-        ulong bindingKey() const nothrow @nogc
-        {
-            return key;
-        }
-
-        string bindingType()
-        {
-            return "AnalogReading";
-        }
-
-        @Expose @Capability("calibrate") int calibrate()
-        {
-            return 42;
-        }
-    }
-
-    unittest
-    {
-        import std.exception : enforce;
-
-        VMOptions options;
-        options.limits.objects = 16;
-        auto vm = new VM(options);
-        scope (exit)
-            vm.close();
-        vm.register!Reading();
-        vm.registerShape!Reading("Reading", "", null);
-        Declaration level;
-        level.name = "level";
-        level.kind = MemberKind.property;
-        level.type = apiType!double;
-        level.writable = true;
-        vm.registerShape!Reading("AnalogReading", "Reading", [
-            ManualBinding(level, (c) {
-                c.append(c.argument(0).read!Reading.number);
-            }, (c) {
-                c.argument(0).read!Reading.number = c.argument(2).read!double;
-            })
-        ]);
-        Declaration invalid = Declaration("invalid", ApiType.named("AnalogReading"));
-        invalid.kind = MemberKind.function_;
-        vm.registerNamespace("samples", [
-            ManualBinding(invalid, (frame) { frame.append(1); })
-        ]);
-        auto current = new Reading;
-        current.origin = vm;
-        current.key = 1;
-        vm.setNominalGlobal("reading", current);
-        vm.registerDelegate("copyReading", () => current);
-        vm.execute("reading.level = 7; assert(({[reading]=true})[copyReading()] and reading.level == 7 and not pcall(function() return reading.calibrate end))",
-                "reading");
-        vm.execute("local ok,e=pcall(samples.invalid); assert(not ok and string.find(tostring(e),'Invalid nominal result',1,true))",
-                "result");
-        auto baseline = vm.stats;
-        auto read = vm.execute!Function("return function(x) return x.level end", "read");
-        scope (exit)
-            read.release();
-        foreach (i; 2 .. 130)
-        {
-            auto sample = new Reading;
-            sample.origin = vm;
-            sample.key = i;
-            enforce(!read.call!double(sample));
-            vm.collect();
-            enforce(vm.registered!Reading(i) is null && vm.stats.objects == baseline.objects);
-        }
-        enforce(vm.registered!Reading(1) is current);
-        vm.invalidate(current);
-        enforce(vm.registered!Reading(1) is null && vm.stats.objects == 0);
-        auto replacement = new Reading;
-        replacement.origin = vm;
-        replacement.key = 1;
-        auto keep = vm.newTable();
-        scope (exit)
-            keep.release();
-        keep.set("new", replacement);
+        auto sample = new Reading;
+        sample.origin = vm;
+        sample.key = i;
+        enforce(!read.call!double(sample));
         vm.collect();
-        enforce(vm.registered!Reading(1) is replacement && vm.registeredCount!Reading == 1);
-        enforce(vm.registeredValues!Reading == [replacement]);
-        vm.execute("assert(not pcall(function() return reading.level end))", "retired");
-        enforce(keep.get!Reading("new") is replacement);
+        enforce(vm.registered!Reading(i) is null && vm.stats.objects == baseline.objects);
     }
+    enforce(vm.registered!Reading(1) is current);
+    vm.invalidate(current);
+    enforce(vm.registered!Reading(1) is null && vm.stats.objects == 0);
+    auto replacement = new Reading;
+    replacement.origin = vm;
+    replacement.key = 1;
+    auto keep = vm.newTable();
+    scope (exit)
+        keep.release();
+    keep.set("new", replacement);
+    vm.collect();
+    enforce(vm.registered!Reading(1) is replacement && vm.registeredCount!Reading == 1);
+    enforce(vm.registeredValues!Reading == [replacement]);
+    vm.execute("assert(not pcall(function() return reading.level end))", "retired");
+    enforce(keep.get!Reading("new") is replacement);
 }
 
 unittest
@@ -4547,7 +4611,7 @@ unittest
             aliasRef.release();
         enforce(root.sameTable(aliasRef) && !root.hasMetatable);
         auto before = vm.referenceCount;
-        size_t target = vm.growthAttempts + ordinal;
+        size_t target = vm.stats.growthAttempts + ordinal;
         vm.failGrowth(target);
         bool succeeded;
         try
@@ -4566,9 +4630,9 @@ unittest
         }
         catch (LuauException e)
         {
-            enforce(e.diagnostic.kind == Failure.limit && vm.growthAttempts >= target, e.msg);
+            enforce(e.diagnostic.kind == Failure.limit && vm.stats.growthAttempts >= target, e.msg);
         }
-        auto hit = vm.growthAttempts >= target;
+        auto hit = vm.stats.growthAttempts >= target;
         vm.failGrowth(0);
         enforce(vm.referenceCount == before && lua_gettop(vm.state) == 0);
         root.set("ok", 1);
@@ -4640,4 +4704,532 @@ unittest
     }, "records");
     assertThrown!LuauException(saved.read(0, 1));
     enforce(vm.stats.references == 0);
+}
+
+@ScriptClass(Ownership.hostOwned) private final class Dial
+{
+    @Expose int value;
+}
+
+@ScriptClass(Ownership.scriptOwned) private final class Ticket
+{
+    @Expose int number = 7;
+}
+
+// Member reads through globals stay dynamic while built-in calls use fast paths.
+unittest
+{
+    import std.exception : enforce;
+
+    foreach (release; [false, true])
+    {
+        auto vm = new VM;
+        scope (exit)
+            vm.close();
+        vm.register!Dial();
+        auto dial = new Dial;
+        dial.value = 1;
+        vm.setGlobal("dial", dial);
+        auto profile = CompileOptions(release);
+        auto read = vm.load(compile(q{
+            local function current() return dial.value end
+            return current
+        }, "import", profile));
+        auto current = read.call!Function();
+        enforce(current.call!int() == 1);
+        dial.value = 2;
+        enforce(current.call!int() == 2);
+        // The host changes state between two reads of one call, also across a coroutine.
+        auto turn = vm.bind(() { ++dial.value; });
+        enforce(vm.load(compile(q{
+            local turn = ...
+            local function read() return dial.value end
+            local first = read()
+            turn()
+            local second = read()
+            local step = coroutine.wrap(function()
+                coroutine.yield(dial.value)
+                turn()
+                return dial.value
+            end)
+            return first * 1000 + second * 100 + step() * 10 + step()
+        }, "turns", profile)).call!int(turn) == 2334);
+        turn.release();
+        vm.invalidate(dial);
+        enforce(!vm.load(compile("return (pcall(function() return dial.value end))",
+                "revoked", profile)).call!bool());
+        // A chunk can shadow any global in its own environment, before or after a first read.
+        enforce(vm.load(compile(q{
+            local function size() return math.abs(-3) end
+            local before = size()
+            math = { abs = function() return 9 end }
+            local after = size()
+            local function first(t) for _, v in ipairs(t) do return v end end
+            local plain = first({ 4 })
+            ipairs = function() return function(_, i) if not i then return 1, 5 end end end
+            return before * 100 + after * 10 + plain + first({ 4 }) * 1000
+        }, "shadow", profile)).call!int() == 5394);
+        enforce(vm.execute!int("return math.abs(-3)", "isolated") == 3);
+    }
+}
+
+// Upstream leaves these corrections off. See `configure` in the bridge.
+unittest
+{
+    import std.exception : enforce;
+
+    auto vm = new VM;
+    scope (exit)
+        vm.close();
+    foreach (release; [false, true])
+        enforce(vm.load(compile(q{
+            local result
+            for i = 1, 2 do
+                result = if i == 2 then {} else nil
+            end
+            return type(result)
+        }, "conditional", CompileOptions(release))).call!string() == "table" && vm.load(compile(q{
+            local field = 2147483647
+            assert(not pcall(function() return bit32.extract(1, 2147483647, 1) end))
+            assert(not pcall(function() return bit32.extract(1, field, 1) end))
+            assert(not pcall(bit32.replace, 1, 1, field, 1))
+            return bit32.lshift(1, -2147483648) + bit32.rshift(1, -field - 1)
+        }, "overflow", CompileOptions(release))).call!int() == 0);
+}
+
+// The coarse clock can postpone a precise reading but never let a script escape.
+unittest
+{
+    import std.exception : collectException, enforce;
+
+    VMOptions options;
+    options.limits.deadline = 40.msecs;
+    foreach (release; [false, true])
+        foreach (source; [
+            "while true do end", "for i = 1, math.huge do end",
+            "local s = string.rep('a', 60000) while true do s:reverse() end",
+            "local function f(n) if n > 0 then f(n - 1) end end while true do f(100) end",
+            "while true do pcall(function() while true do end end) end",
+            "local co = coroutine.wrap(function() while true do end end) co()",
+            "local t = table.create(2000, 1) while true do table.sort(t, function(a, b) return a < b end) end",
+    ])
+        {
+            auto vm = new VM(options);
+            scope (exit)
+                vm.close();
+            auto script = vm.load(compile(source, "endless", CompileOptions(release)));
+            immutable start = MonoTime.currTime;
+            auto failure = collectException!LuauException(script.call());
+            immutable elapsed = MonoTime.currTime - start;
+            enforce(failure && failure.diagnostic.kind == Failure.timeout, source);
+            enforce(elapsed >= 40.msecs && elapsed < 2000.msecs, source);
+            enforce(vm.execute!int("return 1", "recovered") == 1);
+        }
+}
+
+unittest
+{
+    import std.array : join;
+    import std.exception : enforce;
+
+    VMOptions options;
+    options.limits.logMessageBytes = 5;
+    options.limits.logMessagesPerSecond = 8;
+    string[] logs;
+    options.logSink = (line) { logs ~= line; };
+    auto vm = new VM(options);
+    scope (exit)
+        vm.close();
+    vm.execute(q{
+        print("abcdefgh")
+        print("abcdé")
+        print("abc", "def")
+        print("\xff")
+        print("a", 1, true, nil)
+        print(string.rep("\x80", 40))
+        print()
+        print(2 ^ 53 - 1)
+        for _ = 1, 100 do print("flood") end
+    }, "output");
+    enforce(logs == [
+        "abcde", "abcd", "abc\td", "<byte", "a\t1\tt", "<byte", "", "90071"
+    ]);
+    enforce(vm.stats.logMessages == 8 && vm.stats.logDropped == 100);
+    options.limits.logMessagesPerSecond = 0;
+    auto silent = new VM(options);
+    scope (exit)
+        silent.close();
+    silent.execute("print('hidden')", "silent");
+    enforce(logs.length == 8 && silent.stats.logDropped == 1);
+    logs = null;
+    auto wide = new VM(VMOptions(Limits.init, null, options.logSink));
+    scope (exit)
+        wide.close();
+    wide.execute("print(123456789, 0.1, 1 / 3, 0.1 + 0.2, 1e15, 2 ^ 53, 1e300, -5, 0 / 0, -1 / 0)",
+            "numbers");
+    enforce(logs == [
+        "123456789\t0.1\t0.3333333333333333\t0.30000000000000004\t1000000000000000\t9007199254740992\t1e+300\t-5\tnan\t-inf"
+    ], logs[0]);
+    logs = null;
+    auto spelled = wide.execute!string(q{
+        local spelled = {}
+        for exponent = -320, 280, 40 do
+            for _, digits in { 1, -1 / 3, 1.2345678901234567, 9007199254740991, 0.1 + 0.2, 0, -0 } do
+                table.insert(spelled, tostring(digits * 10 ^ exponent))
+                print(digits * 10 ^ exponent)
+            end
+        end
+        return table.concat(spelled, "\n")
+    }, "spelling");
+    enforce(logs.length == 112 && logs.join("\n") == spelled
+            && !wide.stats.logDropped, logs.join("\n"));
+}
+
+private double turned(double angle = 3.141592653589793, float scale = 0.5, int turns = -2)
+{
+    return angle * scale * turns;
+}
+
+// The reference spells a default with all its digits.
+unittest
+{
+    import std.exception : enforce;
+
+    ApiRegistry registry;
+    registry.registerFunction!turned();
+    foreach (literal; ["`3.141592653589793`", "`0.5`", "`-2`"])
+        enforce(registry.markdown().canFind(literal), literal);
+}
+
+// The host sees the cause of a native failure. The script sees that it happened.
+unittest
+{
+    import std.exception : enforce;
+
+    VMOptions options;
+    VM vm;
+    string[] causes;
+    options.nativeErrorSink = (failure) {
+        causes ~= failure.msg;
+        vm.execute("return 1", "reentry");
+    };
+    vm = new VM(options);
+    scope (exit)
+        vm.close();
+    vm.registerDelegate("broken", delegate int() {
+        throw new Exception("password at /srv/private");
+    });
+    vm.registerDelegate("rejected", delegate int() {
+        throw new LuauException(Failure.argument, "Expected");
+    });
+    // The boundary carries 255 bytes and never half a character.
+    vm.registerDelegate("verbose", delegate int() {
+        import std.range : repeat;
+        import std.array : join;
+
+        throw new LuauException(Failure.argument, "é".repeat(200).join);
+    });
+    enforce(vm.execute!string("return tostring(select(2, pcall(verbose)))", "cut").length == 254);
+    auto message = vm.execute!string(
+            "assert(not pcall(rejected)) return tostring(select(2, pcall(broken)))", "failure");
+    enforce(message == "Native callback failed" && causes == [
+        "password at /srv/private"
+    ]);
+    enforce(vm.execute!int("return 1", "after") == 1);
+}
+
+// Identities outgrow 32 bits in a long-lived VM.
+unittest
+{
+    import std.exception : enforce;
+
+    auto vm = new VM;
+    scope (exit)
+        vm.close();
+    vm.register!(Dial, Ticket)();
+    vm.nextId = uint.max;
+    vm.nextCallback = uint.max;
+    auto dial = new Dial;
+    dial.value = 11;
+    vm.setGlobal("dial", dial);
+    vm.registerDelegate("ticket", delegate Ticket() { return new Ticket; });
+    enforce(vm.nextId > uint.max && vm.nextCallback > uint.max);
+    enforce(vm.execute!int("local t = ticket() assert(t == t) return dial.value + t.number",
+            "wide") == 18);
+    enforce(vm.objects.length == 2);
+    vm.collect();
+    enforce(vm.objects.length == 1 && vm.execute!int("return dial.value", "live") == 11);
+}
+
+// Every request arrives exactly once.
+unittest
+{
+    import std.exception : enforce;
+
+    enum producers = 4, requests = 2000;
+    auto queue = new CancellationQueue(null);
+    NativeThread[] threads;
+    foreach (producer; 0 .. producers)
+        threads ~= (long base) {
+        return new NativeThread({
+            foreach (i; 0 .. requests)
+            {
+                auto token = new Cancellation(queue, base + i);
+                token.request();
+                token.request();
+            }
+        });
+    }(producer * requests);
+    foreach (thread; threads)
+        thread.start();
+    bool[producers * requests] seen;
+    size_t received;
+    immutable end = MonoTime.currTime + 20_000.msecs;
+    while (received < producers * requests && MonoTime.currTime < end)
+        for (auto token = queue.take(); token; token = CancellationQueue.advance(token))
+        {
+            enforce(token.requested && !seen[token.task]);
+            seen[token.task] = true;
+            ++received;
+        }
+    foreach (thread; threads)
+        thread.join();
+    enforce(received == producers * requests && queue.empty);
+}
+
+// No single library call, load or conversion escapes the deadline. Without a check inside it,
+// each of these runs for seconds to hours.
+unittest
+{
+    import std.algorithm : cartesianProduct, joiner, map;
+    import std.array : array, join;
+    import std.conv : to;
+    import std.exception : enforce;
+    import std.range : chunks, enumerate;
+
+    // Every text made of one part per row has the same hash in Luau, whose hash has no key.
+    // The rows stand in the order in which the hash consumes them, from the end of the text.
+    static immutable rows = [
+        "wMcA5OcAVPcA3jcAwndAVodA5pdA3KfAw0fA3KCBw0CBwnEBVoEB5pEBwMFB5OFB",
+        "8T0AYU0AzV0AYt1A8u1Azw1A184AR94A1W5AsY5ARZ5ARw6Asx6A1z6Az87AY97A",
+        "viABUjAB8kABUIBBvJBB8LBBMiBBnjBB0lBB0ICBnKCBMLCBidGBHeGBHDHBiEHB",
+        "0qDAQrDArsDAk6GAJ7GAkxIAJyIA0zIAJXJAkYJArU1AQV1A0W1Ar42A062AQ72A",
+    ];
+    auto parts = rows.map!(row => row.chunks(4).map!(part => part.to!string).array).array;
+    auto colliding = cartesianProduct(parts[3], parts[2], parts[1], parts[0]).map!(
+            text => [text.expand].join).array;
+    enforce(colliding.length == 65_536);
+
+    VMOptions options;
+    options.limits.deadline = 20.msecs;
+    options.limits.copyBytes = 16 << 20;
+    static void expectTimeout(string name, scope void delegate() action,
+            Duration tolerance = 1000.msecs)
+    {
+        immutable start = MonoTime.currTime;
+        auto failure = Failure.runtime;
+        try
+            action();
+        catch (LuauException error)
+            failure = error.diagnostic.kind;
+        immutable spent = MonoTime.currTime - start;
+        enforce(failure == Failure.timeout && spent < tolerance,
+                name ~ ": " ~ failure.to!string ~ " after " ~ spent.toString);
+    }
+
+    foreach (script; [
+        // A periodic text makes a literal search quadratic.
+        q{local text = string.rep("a", 4000000)
+          return string.find(text, string.rep("a", 2000000) .. "b" .. string.rep("a", 1000), 1, true)},
+        q{local text = string.rep("a", 4000000)
+          return string.split(text, string.rep("a", 2000000) .. "b" .. string.rep("a", 1000))},
+        "return string.split(texts, ',')",
+        // Each comparison reads megabytes, or runs another library function.
+        q{local base = string.rep("a", 4000000) local a, b = base .. "x", base .. "y"
+          local list = table.create(200000, a) for i = 1, 200000, 2 do list[i] = b end table.sort(list)},
+        q{table.sort(table.create(20000, table.create(200000, 1)), table.find)},
+        q{local list = table.create(200000, 1)
+          local meta = { __lt = table.find } setmetatable(list, meta)
+          table.sort(table.create(20000, list))},
+        q{local object = setmetatable(table.create(1000000, ""), { __tostring = table.concat })
+          return string.format(string.rep("%*", 200), table.unpack(table.create(200, object)))}
+    ])
+    {
+        auto vm = new VM(options);
+        scope (exit)
+            vm.close();
+        vm.setGlobal("texts", colliding.join(","));
+        auto fn = vm.load(compile(script, "escape"));
+        expectTimeout(script, { fn.call!Value(); });
+    }
+
+    auto vm = new VM(options);
+    scope (exit)
+        vm.close();
+    auto chunk = compile("return {" ~ colliding[0 .. 50_000].map!(text => '"' ~ text ~ '"')
+            .array.join(",") ~ "}", "constants");
+    expectTimeout("load", { vm.load(chunk); });
+
+    // Interning a text that already exists allocates nothing, so only the split itself can stop.
+    options.limits.deadline = 60_000.msecs;
+    auto patient = new VM(options);
+    scope (exit)
+        patient.close();
+    patient.setGlobal("texts", colliding[0 .. 20_000].join(","));
+    auto again = patient.load(compile(`
+        local kept = string.split(texts, ",")
+        return function() return #string.split(texts, ",") + #kept end
+    `, "again")).call!Function();
+    patient.restrictExecution(20.msecs);
+    expectTimeout("interned", { again.call!int(); }, 250.msecs);
+
+    auto keys = vm.newTable();
+    foreach (i; 1 .. 60_001)
+        keys.set(collidingKey(i), true);
+    expectTimeout("conversion", { keys.snapshot!(long, bool)(); });
+    enforce(vm.execute!int("return 1", "alive") == 1);
+    // Each conversion has its own time, however long ago the previous one started.
+    auto plain = new VM(options);
+    scope (exit)
+        plain.close();
+    plain.restrictExecution(20.msecs);
+    plain.setGlobal("numbers", new int[600]);
+    foreach (_; 0 .. 2)
+    {
+        enforce(plain.getGlobal!(int[])("numbers").length == 600);
+        NativeThread.sleep(25.msecs);
+    }
+}
+
+/// A different key below 2^53 for each `index` below 2^21, all in one bucket of an associative
+/// array. Druntime picks the bucket from the low half of `(key ^ key >> 13) * constant`.
+private long collidingKey(ulong index)
+{
+    ulong key = index << 32;
+    foreach (_; 0 .. 4)
+        key = index << 32 | ((key >> 13) & uint.max);
+    return key;
+}
+
+// The deadline ends the script. A native callback that it interrupts finishes its own work.
+unittest
+{
+    import std.exception : enforce;
+
+    VMOptions options;
+    options.limits.deadline = 20.msecs;
+    auto vm = new VM(options);
+    scope (exit)
+        vm.close();
+    size_t made;
+    auto slow = vm.bind(() {
+        NativeThread.sleep(40.msecs);
+        foreach (_; 0 .. 8)
+        {
+            auto buffer = vm.newBuffer(1 << 20);
+            made += buffer.length;
+            buffer.release();
+        }
+        return new char[1 << 20].idup;
+    });
+    auto fn = vm.load(compile(q{
+        local slow = ...
+        pcall(slow)
+        while true do pcall(string.rep, "a", 100000) end
+    }, "late"));
+    auto failure = Failure.runtime;
+    try
+        fn.call(slow);
+    catch (LuauException error)
+        failure = error.diagnostic.kind;
+    enforce(made == 8 << 20 && failure == Failure.timeout);
+}
+
+// Every library function refuses or survives numbers outside the range of int. The run under
+// UBSan gives this test its purpose.
+unittest
+{
+    import std.exception : enforce;
+
+    VMOptions options;
+    options.limits.vmBytes = 8 << 20;
+    options.limits.deadline = 120_000.msecs;
+    auto vm = new VM(options);
+    scope (exit)
+        vm.close();
+    enforce(vm.execute!int(q{
+        local calls = 0
+        for _, value in { 1e10, -2147483649, 9007199254740992, 1e300, -1 / 0, 0 / 0, 2e19 } do
+            local keyed = {}
+            pcall(function() keyed[value] = 1 end)
+            pcall(function() for i = 1, 40 do keyed["k" .. i] = keyed[value] end end)
+            pcall(function() for i = value, value do break end return value // 1 % 3 end)
+            for _, library in { string, table, math, bit32, utf8, buffer, vector } :: { any } do
+                for name, member in library do
+                    if type(member) == "function" then
+                        for _, first in { value, "abc", { 1, 2, 3 }, buffer.create(8) } :: { any } do
+                            for _, second in { value, "%c", 1, { 4 } } :: { any } do
+                                pcall(member, first, second, value)
+                                pcall(member, first, second, value, value)
+                                pcall(member, first, second, 1, value, value)
+                                calls += 3
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return calls
+    }, "extremes") > 5000);
+}
+
+// The bounded search and split agree with a direct implementation on texts of every shape.
+unittest
+{
+    import std.algorithm : map;
+    import std.array : array, split;
+    import std.exception : enforce;
+    import std.random : Random, uniform;
+    import std.range : iota;
+    import std.string : indexOf;
+
+    auto vm = new VM;
+    scope (exit)
+        vm.close();
+    auto library = vm.load(compile(q{
+        return function(...)
+            local first, last = string.find(...)
+            return first or 0, last or 0
+        end, string.split
+    }, "library"));
+    auto functions = library.call!(Returns!(Function, Function));
+    auto random = Random(11);
+    string text(size_t length)
+    {
+        return iota(length).map!(i => uniform(0, 40, random) ? 'a' : 'b').array.idup;
+    }
+
+    foreach (_; 0 .. 400)
+    {
+        // Large enough to leave the original search in half of the cases.
+        auto subject = text(uniform(0, uniform(0, 2, random) ? 60 : 5000, random));
+        auto part = uniform(0, 2, random) && subject.length ? subject[uniform(0,
+                    $, random) .. $] : text(uniform(0, 600, random));
+        immutable start = uniform(-6000, 6000, random);
+        auto found = functions[0].call!(Returns!(int, int))(subject, part, start, true);
+        auto from = start < 0 ? start + cast(int) subject.length + 1 : start;
+        from = from < 1 ? 1 : from;
+        immutable expected = from > subject.length + 1 ? -1 : part.length
+            ? subject.indexOf(part, from - 1) : from - 1;
+        enforce(found == Returns!(int, int)(cast(int) expected + 1, expected < 0
+                ? 0 : cast(int)(expected + part.length)));
+        auto pieces = functions[1].call!(string[])(subject, part);
+        string[] wanted;
+        if (part.length)
+            wanted = subject.length ? subject.split(part) : [""];
+        else
+            foreach (i; 0 .. subject.length)
+                wanted ~= subject[i .. i + 1];
+        enforce(pieces == wanted);
+    }
 }

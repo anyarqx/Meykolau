@@ -1,0 +1,9 @@
+name "limits"
+description "Rate limiting for D, independent of Luau and native code"
+license "MIT"
+targetType "library"
+configuration "library" {
+}
+configuration "unittest" {
+    versions "MeykolauTests"
+}

@@ -1,0 +1,13 @@
+# Luau converts a number to int first and compares the result with the number afterwards.
+# These are the conversions that a script reaches with a value outside the range of int.
+[float-cast-overflow]
+fun:*luau_execute*
+fun:*luaH_get*
+fun:*luaH_newkey*
+fun:*reinsertkey*
+fun:*str_format*
+fun:*perlin*
+fun:lua_tointegerx
+fun:lua_tounsignedx
+fun:*buffer_readbits*
+fun:*buffer_writebits*

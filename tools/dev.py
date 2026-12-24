@@ -1,108 +1,150 @@
-"""Build and exercise the embedding using its local toolchain."""
-from toolchain import *
+"""Build and exercise the embedding. Every command first installs what it needs under build/."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+from toolchain import (BUILD, ENV, EXAMPLE, EXE, JOBS, LDC, LSP, ROOT, WINDOWS,
+                       bootstrap, dub, native, report, require, run)
+
+IMPORTS = ["-I" + str(ROOT / "source"), "-I" + str(ROOT / "limits/source"), "-J" + str(ROOT / "std")]
 
 
-def build(profile):
-    native()
-    dub("build", EXAMPLE, "release" if profile == "release" else "debug")
+REJECTIONS = {
+    "aliases": "Enum aliases need an explicit codec",
+    "ambiguous": "Ambiguous Luau overload",
+    "codecwire": "Codec wire must contain only copied data",
+    "collision": "Member name collision",
+    "defaultoverlap": "Ambiguous Luau overload",
+    "dynamicdefault": "static variable `current` cannot be read at compile time",
+    "freeoverloads": "require explicit @Expose",
+    "hidden": "Exposed member must be public",
+    "lazyarg": "Unsupported parameter storage",
+    "nestedtransfer": "Wrap the complete callback result",
+    "outarg": "Unsupported parameter storage",
+    "pointer": "Unsupported",
+    "propertypair": "Incompatible or unexposed property setter",
+    "reference": "Unsupported parameter storage",
+    "tableoverlap": "Ambiguous Luau overload",
+    "uncoded": "Unsupported binding type",
+    "unsafevalue": "plain scalar storage",
+}
 
 
 def test(profile):
-    build(profile)
+    """Run every executable check with one of the DUB build types `debug` and `release`."""
+    native()
     run("cmake", "--build", BUILD / "desktop", "--target", "allocator_test")
     run(BUILD / "desktop" / ("allocator_test" + EXE), timeout=10)
-    dub("test", LIB, "unittest-release" if profile == "release" else "unittest")
+    dub("test", ROOT / "limits", "unittest")
+    dub("test", ROOT, "unittest-release" if profile == "release" else "unittest")
+    dub("build", EXAMPLE, profile)
     run(EXAMPLE / ("embedding" + EXE), timeout=15)
     for example in ("binary", "automation"):
-        dub("run", LIB / "examples" / example, "release" if profile == "release" else "debug")
-    dub("build", LIB / "cli", "release" if profile == "release" else "debug")
-    cli = LIB / "cli" / ("meykolau" + EXE)
-    project = LIB / "tests/project"
+        dub("run", ROOT / "examples" / example, profile)
+    dub("build", ROOT / "cli", profile)
+    cli = ROOT / "cli" / ("meykolau" + EXE)
+    check_cli(cli)
+    check_confinement(cli)
+    check_consumer(profile)
+
+
+def check_cli(cli):
+    project = ROOT / "tests/project"
     run(cli, "--help")
     run(cli, "run", "entry.luau", "--root", project, timeout=15)
     run(cli, "test", "--root", project, timeout=15)
     ENV["LUAU_LSP"] = str(LSP)
-    run(cli, "check", "entry.luau", "--root", project, timeout=30)
-    run(cli, "check", "test_task.luau", "--root", project, timeout=30)
+    for entry in ("entry.luau", "test_task.luau"):
+        run(cli, "check", entry, "--root", project, timeout=30)
     if json.loads(run(cli, "dump-api", "--format", "json", capture_output=True).stdout)["schemaVersion"] != 1:
         raise ValueError("Unexpected CLI API schema")
-    with tempfile.TemporaryDirectory(prefix="Independent embedding consumer ") as independent:
-        package = Path(independent)
-        (package / "dub.sdl").write_text('name "separate"\ndependency "meykolau" path="' +
-                                         LIB.as_posix() + '"\n')
+    with tempfile.TemporaryDirectory() as fixture:
+        entry = Path(fixture) / "entry.luau"
+        entry.write_text('task.spawn(function() error("child failure") end)')
+        failed = refuse(cli, entry, fixture, "child failure")
+        if failed.count("child failure") != 1:
+            raise ValueError("Spawned task failure was reported more than once: " + failed)
+        entry.write_text("for i = 1, 5000 do print(i) end")
+        printed = run(cli, "run", entry.name, "--root", fixture, capture_output=True, timeout=15).stdout
+        if printed.splitlines() != [str(i) for i in range(1, 5001)]:
+            raise ValueError("The CLI discarded script output")
+        (Path(fixture) / "projection.d.luau").write_text('error("analysis stub executed")')
+        entry.write_text('assert(not pcall(require,"./projection"))')
+        run(cli, "run", entry.name, "--root", fixture, timeout=10)
+
+
+def refuse(cli, entry, root, reason):
+    """Require that the CLI fails for this reason and return its report."""
+    result = subprocess.run([cli, "run", entry.name, "--root", root], text=True, capture_output=True, timeout=15)
+    if result.returncode != 1 or reason not in result.stderr:
+        raise ValueError(f"Expected a failure with {reason!r}: {result.stderr}")
+    return result.stderr
+
+
+def check_confinement(cli):
+    """A project never reaches a link, a device or a file that changes meanwhile."""
+    with tempfile.TemporaryDirectory() as fixture, tempfile.TemporaryDirectory() as elsewhere:
+        root, outside = Path(fixture), Path(elsewhere)
+        entry = root / "child.luau"
+        entry.write_text("")
+        link = root / "linked"
+        if WINDOWS:
+            run("cmd", "/c", "mklink", "/J", link, outside)
+        else:
+            link.symlink_to(outside, target_is_directory=True)
+        try:
+            refuse(cli, entry, root, "linked project entry")
+        finally:
+            if WINDOWS:
+                link.rmdir()
+            else:
+                link.unlink()
+        sentinel = outside / "sentinel.luau"
+        sentinel.write_text('return "hardlink"')
+        hard = root / "source.luau"
+        os.link(sentinel, hard)
+        entry.write_text('assert(require("./source") == "hardlink")')
+        run(cli, "run", entry.name, "--root", root, timeout=10)
+        refuse(cli, entry, hard, "Expected regular project file" if WINDOWS else
+               "Cannot open authorized project root")
+        if not WINDOWS:
+            fifo = root / "unrelated"
+            os.mkfifo(fifo)
+            refuse(cli, entry, root, "Expected regular file")
+            fifo.unlink()
+            check_mutation(cli, root, outside)
+
+
+def check_consumer(profile):
+    """An application finds the package from a folder of its own, also with spaces in the path."""
+    with tempfile.TemporaryDirectory(prefix="Independent embedding consumer ") as directory:
+        package = Path(directory)
+        (package / "dub.sdl").write_text(f'name "separate"\ndependency "meykolau" path="{ROOT.as_posix()}"\n')
         (package / "source").mkdir()
         (package / "source/app.d").write_text(
             'import meykolau; import std.exception : enforce; void main() { auto vm = new VM; '
             'scope(exit) vm.close(); vm.registerDelegate("bytes", () => transfer(vm.newBuffer(8))); '
             'enforce(vm.execute!int("return buffer.len(bytes())","consumer") == 8); }')
-        subprocess.run([DUB, "run", "--compiler=" + str(LDC), "--skip-registry=all",
-                        "--build=" + ("release" if profile == "release" else "debug")],
-                       cwd=package, env=ENV, check=True, timeout=120)
-    with tempfile.TemporaryDirectory() as fixture:
-        target = Path(fixture) / "child.luau"
-        target.write_text('task.spawn(function() error("child failure") end)')
-        child = subprocess.run([cli, "run", target.name, "--root", fixture], text=True, capture_output=True, timeout=15)
-        if child.returncode != 1 or child.stderr.count("child failure") != 1:
-            raise ValueError("Spawned task failure was not reported exactly once: " + child.stderr)
-        (Path(fixture) / "projection.d.luau").write_text('error("analysis stub executed")')
-        target.write_text('assert(not pcall(require,"./projection"))')
-        run(cli, "run", target.name, "--root", fixture, timeout=10)
-        with tempfile.TemporaryDirectory() as outside:
-            link = Path(fixture) / "linked"
-            if WINDOWS:
-                run("cmd", "/c", "mklink", "/J", link, outside)
-            else:
-                link.symlink_to(outside, target_is_directory=True)
-            try:
-                linked = subprocess.run([cli, "run", target.name, "--root", fixture], text=True, capture_output=True, timeout=10)
-                if linked.returncode != 1 or "linked project entry" not in linked.stderr:
-                    raise ValueError("Project confinement failure: " + linked.stderr)
-            finally:
-                if WINDOWS:
-                    link.rmdir()
-                else:
-                    link.unlink()
-            root = Path(fixture)
-            sentinel = Path(outside) / "sentinel.luau"
-            sentinel.write_text('return "hardlink"')
-            hard = root / "source.luau"
-            os.link(sentinel, hard)
-            target.write_text('assert(require("./source") == "hardlink")')
-            run(cli, "run", target.name, "--root", fixture, timeout=10)
-            regular = subprocess.run([cli, "run", target.name, "--root", hard],
-                                     capture_output=True, text=True, timeout=10)
-            reason = "Expected regular project file" if WINDOWS else "Cannot open authorized project root"
-            if regular.returncode != 1 or reason not in regular.stderr:
-                raise ValueError("File accepted as project root: " + regular.stderr)
-            if not WINDOWS:
-                fifo = root / "unrelated"
-                os.mkfifo(fifo)
-                special = subprocess.run([cli, "run", target.name, "--root", fixture],
-                                         capture_output=True, text=True, timeout=10)
-                if special.returncode != 1 or "Expected regular file" not in special.stderr:
-                    raise ValueError("Nonregular entry accepted: " + special.stderr)
-                fifo.unlink()
-                check_mutation(cli, root, Path(outside))
-    if profile == "release":
-        return
-    for name, expected in [("nestedtransfer","Wrap the complete callback result"),
-                           ("freeoverloads","require explicit @Expose"), ("codecwire","Codec wire must contain only copied data"),
-                           ("pointer", "Unsupported"), ("reference", "Unsupported parameter storage"),
-                           ("collision","Member name collision"), ("uncoded","Unsupported binding type"),
-                           ("tableoverlap","Ambiguous Luau overload"), ("defaultoverlap","Ambiguous Luau overload"),
-                           ("dynamicdefault","static variable `current` cannot be read at compile time"), ("lazyarg","Unsupported parameter storage"),
-                           ("outarg","Unsupported parameter storage"), ("hidden","Exposed member must be public"), ("propertypair","Incompatible or unexposed property setter"),
-                           ("aliases","Enum aliases need an explicit codec"), ("ambiguous","Ambiguous Luau overload"), ("unsafevalue","plain scalar storage")]:
-        source = LIB / "tests/compilefail" / (name + ".d")
-        args = [LDC, "-c", "-I" + str(LIB / "source"), "-J" + str(LIB / "std"),
-                "-of=" + str(BUILD / (name + ".o")), source]
-        result = subprocess.run(args, capture_output=True, text=True, timeout=30)
-        if result.returncode != 1 or expected not in result.stderr:
+        dub("run", package, profile)
+
+
+def check_rejections():
+    """Unsupported bindings fail to compile with a message that names the reason."""
+    for name, reason in REJECTIONS.items():
+        result = subprocess.run([LDC, "-c", *IMPORTS, "-of=" + str(BUILD / (name + ".o")),
+                                 ROOT / "tests/compilefail" / (name + ".d")],
+                                capture_output=True, text=True, timeout=30)
+        if result.returncode != 1 or reason not in result.stderr:
             raise ValueError(f"Unexpected compile-fail result for {name}: {result.stderr}")
 
 
 def check_mutation(cli, root, outside):
-    import threading
     rotating = root / "source.luau"
     sentinel = outside / "synthetic.luau"
     sentinel.write_text('return "outside"')
@@ -139,22 +181,18 @@ def check_mutation(cli, root, outside):
         raise ValueError(f"Project rotation failed: {errors}")
 
 
-def check():
+def check_definitions():
+    """The generated declarations accept the example, reject misuse and never vary."""
     definitions = BUILD / "example.d.luau"
     with definitions.open("w") as out:
         run(EXAMPLE / ("embedding" + EXE), "definitions", stdout=out)
-    args = [LSP, "analyze", "--flag:LuauSolverV2=true", "--platform=standard", "--definitions=@host=" + str(definitions)]
-    fixtures = LIB / "tests/analysis"
-    run(*args, EXAMPLE / "consumer.luau")
-    bad = subprocess.run([*args, fixtures / "negative.luau"], text=True,
-                         capture_output=True, timeout=30)
-    diagnostic = bad.stdout + bad.stderr
-    if bad.returncode != 1 or any(f"negative.luau({line}," not in diagnostic for line in range(2,14)):
-        raise ValueError("Missing intended analyzer diagnostics: " + diagnostic)
+    analyzer = [LSP, "analyze", "--flag:LuauSolverV2=true", "--platform=standard",
+                "--definitions=@host=" + str(definitions)]
+    run(*analyzer, EXAMPLE / "consumer.luau")
+    diagnostic = reject(analyzer, ROOT / "tests/analysis/negative.luau", range(2, 14))
     for reason in ("read-only", "missing", "sample", "overload"):
         if reason not in diagnostic.lower():
             raise ValueError("Wrong diagnostic reason: " + diagnostic)
-    print(diagnostic)
     editor_docs = BUILD / "editor-docs.json"
     with editor_docs.open("w", encoding="utf-8") as out:
         run(EXAMPLE / ("embedding" + EXE), "editor-docs", stdout=out)
@@ -171,119 +209,101 @@ def check():
         raise ValueError("Missing Counter schema")
 
 
-
-def check_runtime(profile):
-    package = LIB / "examples/automation"
-    dub("build", package, "release" if profile == "release" else "debug")
-    app = package / ("automation" + EXE)
-    projection = json.loads(run(app, "projection", capture_output=True).stdout)
-    dest = install_projection(projection)
-    check_projection(profile, dest)
-
-
-def install_projection(projection, name="analysis"):
-    # A fresh sibling workspace avoids mixing catalogs. Only swap a fixed,
-    # tool-owned destination.
-    if name not in ("analysis",):
-        raise ValueError("Unknown projection workspace")
-    dest = BUILD / name
-    with tempfile.TemporaryDirectory(dir=BUILD) as workspace:
-        fresh = Path(workspace) / "analysis"
-        write_projection(fresh, projection)
-        if dest.is_symlink():
-            raise ValueError("Analysis destination is a symlink")
-        previous = None
-        if dest.exists():
-            marker = dest / ".meyko-projection"
-            if marker.is_symlink() or not marker.is_file():
-                raise ValueError("Unmanaged projection directory")
-            previous = Path(workspace) / "previous"
-            dest.rename(previous)
-        try:
-            fresh.rename(dest)
-        except OSError:
-            if not dest.exists() and previous is not None:
-                previous.rename(dest)
-            raise
-    return dest
-
-
-def write_projection(dest, projection):
-    dest.mkdir()
-    (dest / ".meyko-projection").touch()
-    for name, source in projection.items():
-        target = dest / name
-        if not target.resolve().is_relative_to(dest.resolve()):
-            raise ValueError("Projection path escapes workspace")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(source, encoding="utf-8")
-
-
-def check_projection(profile, dest):
+def check_projection(profile):
+    """The workspace that a runtime describes satisfies the analyzer and the editor."""
+    app = ROOT / "examples/automation"
+    dub("build", app, profile)
+    projection = json.loads(run(app / ("automation" + EXE), "projection", capture_output=True).stdout)
     analyzer = [LSP, "analyze", "--flag:LuauSolverV2=true", "--platform=standard"]
-    run(*analyzer, *sorted((LIB / "std").glob("*.luau")))
-    analyzer.append("--definitions=@host=" + str(dest / "api.d.luau"))
-    run(*analyzer, *sorted((dest / "project").rglob("*.luau")))
-    binary = LIB / "examples/binary"
-    dub("build", binary, "release" if profile == "release" else "debug")
-    binary_defs = BUILD / "binary.d.luau"
-    with binary_defs.open("w", encoding="utf-8") as out:
+    run(*analyzer, *sorted((ROOT / "std").glob("*.luau")))
+    with tempfile.TemporaryDirectory(dir=BUILD) as directory:
+        workspace = Path(directory)
+        for name, source in projection.items():
+            target = workspace / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(source, encoding="utf-8")
+        checked = [*analyzer, "--definitions=@host=" + str(workspace / "api.d.luau")]
+        run(*checked, *sorted((workspace / "project").rglob("*.luau")))
+        run(sys.executable, ROOT / "tools/editor.py", LSP, workspace / "api.d.luau",
+            workspace / "project/main.luau", workspace / "api-docs.json", "automation", timeout=15)
+        bad = workspace / "modulesNegative.luau"
+        shutil.copyfile(ROOT / "tests/analysis" / bad.name, bad)
+        diagnostic = reject(checked, bad, (4, 5, 6))
+        if "Unknown require" in diagnostic:
+            raise ValueError("Unexpected module diagnostics: " + diagnostic)
+    binary = ROOT / "examples/binary"
+    dub("build", binary, profile)
+    definitions = BUILD / "binary.d.luau"
+    with definitions.open("w", encoding="utf-8") as out:
         run(binary / ("binary" + EXE), "definitions", stdout=out)
-    run(LSP, "analyze", "--platform=standard", "--flag:LuauSolverV2=true",
-        "--definitions=@host=" + str(binary_defs), binary / "process.luau")
-    run(sys.executable, ROOT / "tools/editor.py", LSP, dest / "api.d.luau", dest / "project/main.luau",
-        dest / "api-docs.json", "automation", timeout=15)
-    bad = dest / "modulesNegative.luau"
-    shutil.copyfile(LIB / "tests/analysis" / bad.name, bad)
-    result = subprocess.run([*analyzer, bad], text=True, capture_output=True, timeout=30)
+    run(*analyzer, "--definitions=@host=" + str(definitions), binary / "process.luau")
+
+
+def reject(analyzer, file, lines):
+    """Require a diagnostic on each of these lines and return the report."""
+    result = subprocess.run([*analyzer, file], text=True, capture_output=True, timeout=30)
     diagnostic = result.stdout + result.stderr
-    if result.returncode != 1 or any(f"{bad.name}({line}," not in diagnostic for line in (4,5,6)) or "Unknown require" in diagnostic:
-        raise ValueError("Unexpected module or signal diagnostics: " + diagnostic)
-    print(diagnostic)
+    if result.returncode != 1 or any(f"{file.name}({line}," not in diagnostic for line in lines):
+        raise ValueError(f"Missing intended diagnostics of {file.name}: {diagnostic}")
+    return diagnostic
 
 
 def sanitize():
     if WINDOWS:
         raise ValueError("The instrumented native harness requires Linux and Clang")
+    require("clang", "clang++")
     dest = BUILD / "meykolau-sanitize"
-    run("cmake", "-G", "Ninja", "-S", LIB, "-B", dest, "-DCMAKE_BUILD_TYPE=Debug",
+    # The listed upstream functions convert a number to int before they check its range.
+    # Every other check, and every other function, covers upstream too.
+    ignored = ROOT / "tests/sanitize.ignore"
+    run("cmake", "-G", "Ninja", "-S", ROOT, "-B", dest, "-DCMAKE_BUILD_TYPE=Debug",
         "-DCMAKE_CXX_COMPILER=clang++", "-DCMAKE_C_COMPILER=clang",
-        "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer")
-    run("cmake", "--build", dest, "--target", "meyko_bridge", "allocator_test", "-j4", timeout=900)
+        "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer "
+        f'-fsanitize-ignorelist="{ignored}"')
+    run("cmake", "--build", dest, "--target", "meyko_bridge", "allocator_test", JOBS, timeout=900)
     ENV["UBSAN_OPTIONS"] = "halt_on_error=1"
     run(dest / "allocator_test", timeout=30)
     run(LDC, "-unittest", "-d-version=MeykolauTests", "-main", "-g", "-gcc=clang++", "-Xcc=-fsanitize=address,undefined",
-        "-I" + str(LIB / "source"), "-J" + str(LIB / "std"), "-of=" + str(dest / "host-tests"),
-        *sorted((LIB / "source/meykolau").glob("*.d")), "-L-L" + str(dest / "lib"),
-        *["-L-l" + n for n in ("meyko_bridge","Luau.Compiler","Luau.Ast","Luau.Bytecode",
-                                "Luau.VM","Luau.Common","stdc++")])
-    run(dest / "host-tests", timeout=160)
+        *IMPORTS, "-of=" + str(dest / "host-tests"),
+        *sorted((ROOT / "source/meykolau").glob("*.d")), *sorted((ROOT / "limits/source/meykolau").glob("*.d")), "-L-L" + str(dest / "lib"),
+        *["-L-l" + n for n in ("meyko_bridge", "Luau.Compiler", "Luau.Ast", "Luau.Bytecode",
+                               "Luau.VM", "Luau.Common", "stdc++")])
+    run(dest / "host-tests", timeout=300)
+
+
+def verify():
+    run(sys.executable, ROOT / "tools/test_dev.py")
+    test("debug")
+    check_rejections()
+    check_definitions()
+    check_projection("debug")
+    test("release")
+    if run(EXAMPLE / ("embedding" + EXE), "definitions", capture_output=True).stdout != (BUILD / "example.d.luau").read_text():
+        raise ValueError("Profile-dependent API projection")
+
+
+def bench():
+    native()
+    run("cmake", "--build", BUILD / "desktop", "--target", "direct_calls")
+    run(BUILD / "desktop" / ("direct_calls" + EXE))
+    dub("run", ROOT / "benchmarks", "release")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["bootstrap", "native", "verify", "sanitize", "bench"])
-    opts = parser.parse_args()
-    if opts.command == "bootstrap":
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, action, purpose in (
+            ("native", native, "build the archives that an application links"),
+            ("bootstrap", bootstrap, "install the pinned compiler and language server"),
+            ("verify", verify, "run every test in both profiles"),
+            ("sanitize", sanitize, "run the tests over an instrumented native side"),
+            ("bench", bench, "print current costs")):
+        commands.add_parser(name, help=purpose).set_defaults(action=action)
+    action = parser.parse_args().action
+    if action is not native:
         bootstrap()
-    elif opts.command == "native":
-        prepare_source()
-        native()
-    elif opts.command == "sanitize":
-        sanitize()
-    elif opts.command == "bench":
-        native()
-        run("cmake", "--build", BUILD / "desktop", "--target", "direct_calls")
-        run(BUILD / "desktop" / ("direct_calls" + EXE))
-        dub("run", LIB / "benchmarks", "release")
-    else:
-        run(sys.executable, ROOT / "tools/test_dev.py")
-        test("development")
-        check()
-        check_runtime("development")
-        test("release")
-        if run(EXAMPLE / ("embedding" + EXE), "definitions", capture_output=True).stdout != (BUILD / "example.d.luau").read_text():
-            raise ValueError("Profile-dependent API projection")
+    action()
 
 
 if __name__ == "__main__":
-    main()
+    report(main)

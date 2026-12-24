@@ -2,10 +2,10 @@ module meykolau.async;
 
 import meykolau.vm : Function, number, WakeSignal;
 import meykolau.schema : AsyncBinding;
-import meykolau.compiler : LuauException, checkText;
+import meykolau.compiler : checkText, clip, LuauException;
 import core.sync.mutex : Mutex;
 import std.traits : isIntegral;
-import std.algorithm : min;
+import std.algorithm : max;
 
 package(meykolau) final class Mailbox
 {
@@ -20,12 +20,12 @@ package(meykolau) final class Mailbox
         }
     }
 
-    final class Entry
+    static final class Entry
     {
-        int task;
+        long task;
         Entry prev, next;
         bool linked;
-        this(int task)
+        this(long task)
         {
             this.task = task;
         }
@@ -75,7 +75,7 @@ package(meykolau) final class Mailbox
         }
     }
 
-    int pop()
+    long pop()
     {
         synchronized (lock)
         {
@@ -106,6 +106,7 @@ package(meykolau) abstract class Pending
 /// Thread-safe, single-delivery sink. Host code may retain the sink after cancellation.
 @AsyncBinding final class Completion(T)
 {
+    /// Type of a successful result.
     alias Result = T;
     static assert(is(T == bool) || isIntegral!T || is(T == float) || is(T == double) || is(T == string),
             "Completion payload must have independent scalar or immutable text ownership");
@@ -116,26 +117,30 @@ package(meykolau) abstract class Pending
     private T value;
     private string message;
 
-    package(meykolau) this(Mailbox channel, int task)
+    package(meykolau) this(Mailbox channel, long task)
     {
         this.channel = channel;
-        entry = channel.new Entry(task);
+        entry = new Mailbox.Entry(task);
     }
 
+    /// Deliver a result. Immutable text is shared without a copy.
     bool succeed(T result)
     {
         static if (is(T == string))
-            size_t size = result.length;
+            immutable size = result.length;
         else
-            size_t size = T.sizeof;
-        return publish(result, null, size, true);
+            enum size = T.sizeof;
+        return publish(true, size, result, null);
     }
 
+    /// Deliver an error of at most 256 bytes to the script.
     bool fail(string error)
     {
-        return publish(T.init, error, min(error.length, 256), false);
+        auto text = clip(error, 256).idup;
+        return publish(false, text.length, T.init, text);
     }
 
+    /// The result is no longer wanted. The worker can stop early.
     @property bool cancelled()
     {
         synchronized (channel.lock)
@@ -144,35 +149,24 @@ package(meykolau) abstract class Pending
         }
     }
 
-    private bool publish(T result, string error, size_t size, bool success)
+    private bool publish(bool success, size_t size, T result, string error)
     {
         WakeSignal notify;
         synchronized (channel.lock)
         {
             if (!channel.attached || closed || published)
                 return false;
-            ok = success;
-            if (size > channel.limit - channel.charged)
+            if (size <= channel.limit - channel.charged)
             {
-                ok = false;
-                message = "Completion payload limit";
+                ok = success;
+                value = result;
+                message = error;
+                charge = size;
+                channel.charged += size;
+                channel.peak = max(channel.peak, channel.charged);
             }
             else
-            {
-                charge = size;
-                channel.charged += charge;
-                if (channel.peak < channel.charged)
-                    channel.peak = channel.charged;
-                if (success)
-                {
-                    static if (is(T == string))
-                        value = result.idup;
-                    else
-                        value = result;
-                }
-                else
-                    message = error[0 .. size].idup;
-            }
+                message = "Completion payload limit";
             published = true;
             if (!channel.first)
                 notify = channel.wake;

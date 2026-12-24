@@ -66,7 +66,7 @@ void simulate(bool threaded)(bool projection)
             if (report.pendingExternal && !report.ready && report.nextWake.isNull)
                 enforce(options.wake.wait(2000.msecs), "Sensor timed out");
     }
-    enforce(task.status == TaskStatus.completed, task.diagnostic);
+    enforce(task.status == TaskStatus.completed, task.diagnostic.message);
     auto idle = runtime.start("readSensor(0)", "@project/idle.luau", ctx);
     runtime.step(1000, 1);
     enforce(idle.status == TaskStatus.waiting && outstanding !is null);

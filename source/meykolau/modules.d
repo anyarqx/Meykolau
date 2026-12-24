@@ -9,12 +9,6 @@ import std.ascii : isAlphaNum;
 import std.uni : toLower;
 import std.sumtype : match;
 
-private void verify(bool ok, string message)
-{
-    if (!ok)
-        throw new LuauException(Failure.moduleLoad, message);
-}
-
 private bool component(string text) @safe pure nothrow @nogc
 {
     if (!text.length || text.length > 128)
@@ -27,17 +21,18 @@ private bool component(string text) @safe pure nothrow @nogc
 
 private string canonicalRequest(string id, out string[] parts)
 {
-    verify(id.length <= 200 && id.endsWith(".luau"), "Expected canonical .luau source name");
+    require(id.length <= 200 && id.endsWith(".luau"), Failure.moduleLoad,
+            "Expected canonical .luau source name");
     auto path = id[0 .. $ - 5];
     parts = path.split("/");
-    verify(parts.length > 1 && parts.length <= 32 && [
+    require(parts.length > 1 && parts.length <= 32 && [
         "@std", "@native", "@project"
-    ].canFind(parts[0]), "Invalid module root");
+    ].canFind(parts[0]), Failure.moduleLoad, "Invalid module root");
     foreach (p; parts[1 .. $])
-        verify(component(p), "Invalid module component");
+        require(component(p), Failure.moduleLoad, "Invalid module component");
     if (path.endsWith("/init"))
         path = path[0 .. $ - 5];
-    verify(path.canFind('/'), "Ambiguous module");
+    require(path.canFind('/'), Failure.moduleLoad, "Ambiguous module");
     return path;
 }
 
@@ -48,12 +43,15 @@ string moduleRequest(string sourceId)
     return canonicalRequest(sourceId, parts);
 }
 
+/// Bounds of the module catalog of one runtime.
 struct ModuleLimits
 {
+    /// Modules, and remembered import spellings.
     size_t count = 512;
     size_t totalBytes = 8 << 20;
     size_t sourceBytes = 1 << 20;
     uint aliases = 128;
+    /// Modules that can initialize one inside another.
     uint dependencyDepth = 32;
 }
 
@@ -96,18 +94,8 @@ package(meykolau) final class Modules
         this.releaseProfile = releaseProfile;
     }
 
-    @property size_t[2] cacheCounts() const
-    {
-        size_t[2] counts;
-        foreach (unit; index)
-        {
-            if (unit.state == Unit.State.loaded)
-                ++counts[0];
-            if (unit.state == Unit.State.failed)
-                ++counts[1];
-        }
-        return counts;
-    }
+    /// Cached successes and failures.
+    size_t loaded, failed;
 
     @property size_t count() const
     {
@@ -121,37 +109,40 @@ package(meykolau) final class Modules
 
     void addAlias(string name, string root)
     {
-        verify(vm.phase == Phase.configuring, "Module configuration sealed");
-        verify(root.length <= 200 && aliases.length < limits.aliases, "Module alias limit");
-        verify(component(name) && !["native", "std", "project",
-            "self"].canFind(name.toLower) && name !in aliases, "Invalid or reserved alias");
+        require(vm.phase == Phase.configuring, Failure.moduleLoad, "Module configuration sealed");
+        require(root.length <= 200 && aliases.length < limits.aliases,
+                Failure.moduleLoad, "Module alias limit");
+        require(component(name) && !["native", "std", "project",
+            "self"].canFind(name.toLower) && name !in aliases,
+                Failure.moduleLoad, "Invalid or reserved alias");
         foreach (existing; aliases.byKey)
-            verify(name.toLower != existing.toLower, "Alias case collision");
+            require(name.toLower != existing.toLower, Failure.moduleLoad, "Alias case collision");
         auto parts = root.split("/");
-        verify(parts.length <= 32 && ["@std", "@native",
-            "@project"].canFind(parts[0]), "Invalid alias root");
+        require(parts.length <= 32 && ["@std", "@native",
+            "@project"].canFind(parts[0]), Failure.moduleLoad, "Invalid alias root");
         foreach (p; parts[1 .. $])
-            verify(component(p), "Invalid alias component");
+            require(component(p), Failure.moduleLoad, "Invalid alias component");
         aliases[name] = root;
     }
 
     Unit add(string id, string source)
     {
-        verify(vm.phase == Phase.configuring, "Module configuration sealed");
-        verify(!source.startsWith(analysisHeader), "Analysis projection cannot be loaded");
+        require(vm.phase == Phase.configuring, Failure.moduleLoad, "Module configuration sealed");
+        require(!source.startsWith(analysisHeader), Failure.moduleLoad,
+                "Analysis projection cannot be loaded");
         string[] parts;
         auto path = canonicalRequest(id, parts);
-        verify(path !in index, "Ambiguous module");
-        if (index.length >= limits.count || source.length > limits.sourceBytes
-                || source.length > vm.sourceByteLimit || source.length > limits.totalBytes - bytes)
-            throw new LuauException(Failure.limit, "Module budget exceeded");
+        require(path !in index, Failure.moduleLoad, "Ambiguous module");
+        require(index.length < limits.count && source.length <= limits.sourceBytes
+                && source.length <= vm.sourceByteLimit && source.length <= limits.totalBytes - bytes,
+                Failure.limit, "Module budget exceeded");
         string prefix = parts[0];
         foreach (p; parts[1 .. $])
         {
             prefix ~= "/" ~ p;
             auto folded = prefix.toLower;
             if (auto existing = folded in spelling)
-                verify(*existing == prefix, "Module case collision");
+                require(*existing == prefix, Failure.moduleLoad, "Module case collision");
         }
         prefix = parts[0];
         foreach (p; parts[1 .. $])
@@ -170,14 +161,14 @@ package(meykolau) final class Modules
 
     void add(Chunk artifact)
     {
-        verify(artifact !is null && artifact.options.releaseProfile == releaseProfile,
-                "Module compile profile mismatch");
+        require(artifact !is null && artifact.options.releaseProfile == releaseProfile,
+                Failure.moduleLoad, "Module compile profile mismatch");
         add(artifact.sourceName, artifact.source).artifact = artifact;
     }
 
     private string resolve(string caller, string spec)
     {
-        verify(spec.length && spec.length <= 256, "Invalid module request");
+        require(spec.length && spec.length <= 256, Failure.moduleLoad, "Invalid module request");
         auto input = spec.split("/");
         string[] parts;
         size_t floor = 1;
@@ -185,8 +176,8 @@ package(meykolau) final class Modules
         {
             if (input[0].toLower == "@self")
             {
-                verify(caller.endsWith("/init.luau") && caller.startsWith("@"),
-                        "@self requires an init.luau module");
+                require(caller.endsWith("/init.luau") && caller.startsWith("@"),
+                        Failure.moduleLoad, "@self requires an init.luau module");
                 parts = caller[0 .. $ - 10].split("/");
             }
             else if (auto root = input[0][1 .. $] in aliases)
@@ -200,10 +191,11 @@ package(meykolau) final class Modules
         }
         else
         {
-            verify(spec.startsWith("./") || spec.startsWith("../"),
-                    "Expected relative or aliased path");
+            require(spec.startsWith("./") || spec.startsWith("../"),
+                    Failure.moduleLoad, "Expected relative or aliased path");
             parts = caller.split("/");
-            verify(parts.length > 1 && parts[0].startsWith("@"), "No module root for caller");
+            require(parts.length > 1 && parts[0].startsWith("@"),
+                    Failure.moduleLoad, "No module root for caller");
             parts.length--;
             if (caller.endsWith("/init.luau") && parts.length > 1)
                 parts.length--;
@@ -214,12 +206,13 @@ package(meykolau) final class Modules
                 continue;
             if (p == "..")
             {
-                verify(parts.length > floor, "Module path escapes root");
+                require(parts.length > floor, Failure.moduleLoad, "Module path escapes root");
                 parts.length--;
             }
             else
             {
-                verify(parts.length < 32 && component(p), "Invalid import component");
+                require(parts.length < 32 && component(p), Failure.moduleLoad,
+                        "Invalid import component");
                 parts ~= p;
             }
         }
@@ -237,7 +230,8 @@ package(meykolau) final class Modules
         {
             auto key = resolve(caller, request);
             auto ptr = key in index;
-            verify(ptr !is null, "Module not found: " ~ key);
+            if (!ptr)
+                throw new LuauException(Failure.moduleLoad, "Module not found: " ~ key);
             unit = *ptr;
             if (resolutionCount < limits.count)
             {
@@ -260,7 +254,8 @@ package(meykolau) final class Modules
                 vm.effect();
             break;
         }
-        verify(chain.length < limits.dependencyDepth, "Module dependency depth limit");
+        require(chain.length < limits.dependencyDepth, Failure.moduleLoad,
+                "Module dependency depth limit");
         chain ~= unit.key;
         scope (exit)
             chain.length--;
@@ -272,18 +267,29 @@ package(meykolau) final class Modules
             scope (exit)
                 fn.release();
             auto result = fn.call!Value();
-            verify(!result.match!(v =>  is(typeof(v) == typeof(null))), "Module returned nil");
+            require(!result.match!(v =>  is(typeof(v) == typeof(null))),
+                    Failure.moduleLoad, "Module returned nil");
             unit.result = result;
             unit.state = Unit.State.loaded;
+            ++loaded;
             return result;
         }
         catch (Exception ex)
         {
             auto script = cast(LuauException) ex;
+            // The importing task ran out of time or was cancelled. That says nothing
+            // about the module, so the next import starts it again.
+            if (script && (script.diagnostic.kind == Failure.timeout
+                    || script.diagnostic.kind == Failure.cancelled))
+            {
+                unit.state = Unit.State.unloaded;
+                throw script;
+            }
             unit.failure = Diagnostic(Failure.moduleLoad, script ? script.msg
                     : "Module initialization failed", unit.id, script
                     ? script.diagnostic.trace : "");
             unit.state = Unit.State.failed;
+            ++failed;
             throw new LuauException(Failure.moduleLoad, unit.failure.message,
                     unit.id, unit.failure.trace);
         }
@@ -299,6 +305,7 @@ package(meykolau) final class Modules
         unit.projection = projection;
         unit.result = Value(retained);
         unit.state = Unit.State.loaded;
+        ++loaded;
     }
     // An isolated tooling tree is derived exclusively from this runtime's catalog.
     string[string] analysisFiles(string identity = "@host")

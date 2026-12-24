@@ -28,6 +28,7 @@ docs/
 __pycache__/
 dub.selections.json
 /meykolau-test-*
+/limits/limits-test-*
 /examples/embedding/embedding
 /examples/automation/automation
 /examples/binary/binary

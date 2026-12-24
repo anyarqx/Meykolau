@@ -30,6 +30,12 @@ coroutine.close = function(co)
 	return close(co)
 end
 
+local function requireSuspendable(operation: string)
+	if not active or coroutine.running() ~= active or not coroutine.isyieldable() then
+		error(operation .. " requires a yieldable managed coroutine")
+	end
+end
+
 return function(admit, arm, cancel, reportError, threads, checkpoint, joinTask)
 	local function driver(fn, ...)
 		local co: thread
@@ -96,16 +102,12 @@ return function(admit, arm, cancel, reportError, threads, checkpoint, joinTask)
 			return schedule(2, seconds, fn, ...)
 		end,
 		wait = function(seconds)
-			if not active or coroutine.running() ~= active or not coroutine.isyieldable() then
-				error("Wait requires a running managed coroutine")
-			end
+			requireSuspendable("Wait")
 			arm(if seconds == nil then 0 else seconds)
 			return coroutine.yield(waiting)
 		end,
 		join = function(handle)
-			if not active or coroutine.running() ~= active or not coroutine.isyieldable() then
-				error("Join requires a running managed coroutine")
-			end
+			requireSuspendable("Join")
 			local id = ids[handle]
 			if not id then
 				error("Invalid task handle")
@@ -118,9 +120,7 @@ return function(admit, arm, cancel, reportError, threads, checkpoint, joinTask)
 			return coroutine.yield(waiting)
 		end,
 		checkpoint = function()
-			if not active or coroutine.running() ~= active or not coroutine.isyieldable() then
-				error("Checkpoint requires a running managed coroutine")
-			end
+			requireSuspendable("Checkpoint")
 			checkpoint()
 			coroutine.yield(waiting)
 		end,
@@ -134,9 +134,7 @@ return function(admit, arm, cancel, reportError, threads, checkpoint, joinTask)
 	}
 	local function wrapAsync(start, reject)
 		return function(...)
-			if not active or coroutine.running() ~= active or not coroutine.isyieldable() then
-				error("Async call requires a yieldable managed coroutine")
-			end
+			requireSuspendable("Async call")
 			start(...)
 			local ok, result = coroutine.yield(waiting)
 			if not ok then
@@ -146,9 +144,7 @@ return function(admit, arm, cancel, reportError, threads, checkpoint, joinTask)
 		end
 	end
 	local function waitSignal(armSignal, timeout)
-		if not active or coroutine.running() ~= active or not coroutine.isyieldable() then
-			error("Signal wait requires a yieldable managed coroutine")
-		end
+		requireSuspendable("Signal wait")
 		armSignal(timeout)
 		local ok, result = coroutine.yield(waiting)
 		if not ok then

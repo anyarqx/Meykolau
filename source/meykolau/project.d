@@ -2,8 +2,9 @@ module meykolau.project;
 
 import meykolau.compiler;
 import meykolau.modules : ModuleLimits;
-import std.algorithm : endsWith, startsWith, canFind;
+import std.algorithm : canFind, endsWith;
 
+/// A finite set of Luau sources held in memory. See `snapshotProject`.
 struct Project
 {
     private string[string] sources;
@@ -16,17 +17,54 @@ struct Project
         return sources.keys.sort.release;
     }
 
+    /// The text of one source.
     string entry(string relative) const
     {
         if (auto source = relative in sources)
             return *source;
-        throw new LuauException(Failure.runtime, "Project source not found");
+        throw new LuauException(Failure.runtime, "Project source not found: " ~ relative);
     }
 
     package(meykolau) void each(scope void delegate(string, string) visit) const
     {
         foreach (path, text; sources)
             visit("@project/" ~ path, text);
+    }
+}
+
+/// Admission shared by every platform. Only the way to read an entry differs.
+private struct Snapshot
+{
+    Project project;
+    private ModuleLimits limits;
+    private size_t entries, totalBytes;
+
+    void visit(uint depth)
+    {
+        require(depth < 32, Failure.runtime, "Directory depth limit");
+        require(++entries <= entryLimit(limits.count), Failure.runtime, "Project entry limit");
+    }
+
+    static bool selects(string path)
+    {
+        return path.endsWith(".luau") && !path.endsWith(".d.luau");
+    }
+
+    /// Admit a source and return the storage that must be filled before `add`.
+    char[] reserve(ulong size)
+    {
+        require(project.sources.length < limits.count && size <= limits.sourceBytes
+                && size <= limits.totalBytes - totalBytes, Failure.runtime,
+                "Project source limit");
+        totalBytes += cast(size_t) size;
+        return new char[cast(size_t) size];
+    }
+
+    void add(string path, char[] text)
+    {
+        import std.exception : assumeUnique;
+
+        project.sources[path] = assumeUnique(text);
     }
 }
 
@@ -46,7 +84,7 @@ version (linux)
 /// The supplied root is a host-authorized directory. Each child open rejects symlinks.
 version (linux) Project snapshotProject(string directory, ModuleLimits limits = ModuleLimits.init)
 {
-    import core.sys.posix.dirent : DIR, closedir, readdir;
+    import core.sys.posix.dirent : closedir, readdir;
     import core.sys.posix.fcntl : open, openat, AT_SYMLINK_NOFOLLOW, O_CLOEXEC,
         O_NOFOLLOW, O_RDONLY, O_DIRECTORY, O_NONBLOCK;
     import core.sys.posix.sys.stat : stat_t, fstat, fstatat, S_ISDIR, S_ISREG, S_ISLNK;
@@ -54,31 +92,23 @@ version (linux) Project snapshotProject(string directory, ModuleLimits limits = 
     import core.stdc.errno : errno;
     import std.string : toStringz, fromStringz;
 
-    void check(bool ok, string message)
-    {
-        if (!ok)
-            throw new LuauException(Failure.runtime, message);
-    }
-
-    check(directory.length && !directory.canFind('\0'), "Invalid project root");
+    require(directory.length && !directory.canFind('\0'), Failure.runtime, "Invalid project root");
     enum flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
     while (directory.length > 1 && directory[$ - 1] == '/')
         directory = directory[0 .. $ - 1];
     auto root = open(directory.toStringz, flags | O_DIRECTORY);
-    check(root >= 0, "Cannot open authorized project root");
+    require(root >= 0, Failure.runtime, "Cannot open authorized project root");
     scope (exit)
         close(root);
-    Project project;
-    size_t total, entries;
+    auto snapshot = Snapshot(Project.init, limits);
     void walk(int parent, string prefix, uint depth)
     {
-        check(depth < 32, "Directory depth limit");
         auto copy = dup(parent);
-        check(copy >= 0, "Cannot duplicate directory handle");
+        require(copy >= 0, Failure.runtime, "Cannot duplicate directory handle");
         auto dir = fdopendir(copy);
         if (!dir)
             close(copy);
-        check(dir !is null, "Cannot enumerate project");
+        require(dir !is null, Failure.runtime, "Cannot enumerate project");
         scope (exit)
             closedir(dir);
         while (true)
@@ -87,55 +117,55 @@ version (linux) Project snapshotProject(string directory, ModuleLimits limits = 
             auto ent = readdir(dir);
             if (ent is null)
             {
-                check(errno == 0, "Cannot read project directory");
+                require(errno == 0, Failure.runtime, "Cannot read project directory");
                 break;
             }
             auto name = fromStringz(ent.d_name.ptr).idup;
             if (name == "." || name == "..")
                 continue;
-            check(++entries <= entryLimit(limits.count), "Project entry limit");
+            snapshot.visit(depth);
             auto entryName = name.toStringz;
             stat_t expected;
-            check(fstatat(parent, entryName, &expected, AT_SYMLINK_NOFOLLOW) == 0
-                    && !S_ISLNK(expected.st_mode), "Unreadable or linked project entry");
-            check(S_ISREG(expected.st_mode) || S_ISDIR(expected.st_mode), "Expected regular file");
+            require(fstatat(parent, entryName, &expected, AT_SYMLINK_NOFOLLOW) == 0
+                    && !S_ISLNK(expected.st_mode), Failure.runtime,
+                    "Unreadable or linked project entry");
+            require(S_ISREG(expected.st_mode) || S_ISDIR(expected.st_mode),
+                    Failure.runtime, "Expected regular file");
             auto fd = openat(parent, entryName, flags);
-            check(fd >= 0, "Unreadable or linked project entry");
+            require(fd >= 0, Failure.runtime, "Unreadable or linked project entry");
             scope (exit)
                 close(fd);
             stat_t info;
-            check(fstat(fd, &info) == 0, "Cannot identify project entry");
-            check(info.st_ino == expected.st_ino && info.st_dev == expected.st_dev,
-                    "Project entry changed during snapshot");
+            require(fstat(fd, &info) == 0, Failure.runtime, "Cannot identify project entry");
+            require(info.st_ino == expected.st_ino && info.st_dev == expected.st_dev,
+                    Failure.runtime, "Project entry changed during snapshot");
             auto path = prefix ~ name;
             if (S_ISDIR(info.st_mode))
             {
                 walk(fd, path ~ "/", depth + 1);
                 continue;
             }
-            check(S_ISREG(info.st_mode), "Expected regular file");
-            if (!name.endsWith(".luau") || name.endsWith(".d.luau"))
+            require(S_ISREG(info.st_mode), Failure.runtime, "Expected regular file");
+            if (!Snapshot.selects(name))
                 continue;
-            check(project.sources.length < limits.count && info.st_size >= 0
-                    && info.st_size <= limits.sourceBytes
-                    && info.st_size <= limits.totalBytes - total, "Project source limit");
-            char[] data = new char[cast(size_t) info.st_size];
+            // A negative size becomes larger than every limit.
+            auto data = snapshot.reserve(info.st_size);
             size_t offset;
             while (offset < data.length)
             {
                 auto n = read(fd, data.ptr + offset, data.length - offset);
-                check(n > 0, "Project file changed during snapshot");
+                require(n > 0, Failure.runtime, "Project file changed during snapshot");
                 offset += n;
             }
             char extra;
-            check(read(fd, &extra, 1) == 0, "Project file changed during snapshot");
-            total += data.length;
-            project.sources[path] = cast(string) data;
+            require(read(fd, &extra, 1) == 0, Failure.runtime,
+                    "Project file changed during snapshot");
+            snapshot.add(path, data);
         }
     }
 
     walk(root, "", 0);
-    return project;
+    return snapshot.project;
 }
 
 /// Hold every ancestor directory open without delete/write sharing throughout
@@ -148,67 +178,56 @@ version (Windows) Project snapshotProject(string directory, ModuleLimits limits 
     import std.utf : toUTF16z;
     import std.algorithm : min;
 
-    Project project;
-    size_t total, entries;
-    void check(bool ok, string message)
-    {
-        if (!ok)
-            throw new LuauException(Failure.runtime, message);
-    }
-
+    auto snapshot = Snapshot(Project.init, limits);
     void walk(string filename, string relative, uint depth)
     {
-        check(depth < 32 && ++entries <= entryLimit(limits.count), "Project entry limit");
+        snapshot.visit(depth);
         HANDLE handle = CreateFileW(filename.toUTF16z, GENERIC_READ, FILE_SHARE_READ, null,
                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, null);
-        check(handle != INVALID_HANDLE_VALUE, "Cannot open project entry");
+        require(handle != INVALID_HANDLE_VALUE, Failure.runtime, "Cannot open project entry");
         scope (exit)
             CloseHandle(handle);
         BY_HANDLE_FILE_INFORMATION info;
-        check(GetFileInformationByHandle(handle, &info) != 0
+        require(GetFileInformationByHandle(handle, &info) != 0
                 && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT),
-                "Invalid or linked project entry");
+                Failure.runtime, "Invalid or linked project entry");
         if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
         {
             foreach (entry; dirEntries(filename, SpanMode.shallow, false))
             {
                 auto name = baseName(entry.name);
-                check(name.length && name[$ - 1] != '.' && name[$ - 1] != ' '
-                        && !name.canFind(':'), "Ambiguous Windows project entry");
+                require(name.length && name[$ - 1] != '.' && name[$ - 1] != ' '
+                        && !name.canFind(':'), Failure.runtime, "Ambiguous Windows project entry");
                 walk(entry.name, relative.length ? relative ~ "/" ~ name : name, depth + 1);
             }
             return;
         }
-        check(relative.length > 0 && GetFileType(handle) == FILE_TYPE_DISK,
-                "Expected regular project file");
-        if (!relative.endsWith(".luau") || relative.endsWith(".d.luau"))
+        require(relative.length > 0 && GetFileType(handle) == FILE_TYPE_DISK,
+                Failure.runtime, "Expected regular project file");
+        if (!Snapshot.selects(relative))
             return;
-        ulong size = (cast(ulong) info.nFileSizeHigh << 32) | info.nFileSizeLow;
-        check(project.sources.length < limits.count && size <= limits.sourceBytes
-                && size <= limits.totalBytes - total, "Project source limit");
-        auto data = new char[cast(size_t) size];
+        auto data = snapshot.reserve((cast(ulong) info.nFileSizeHigh << 32) | info.nFileSizeLow);
         size_t offset;
         while (offset < data.length)
         {
             DWORD copied;
-            check(ReadFile(handle, data.ptr + offset,
+            require(ReadFile(handle, data.ptr + offset,
                     cast(DWORD) min(data.length - offset, DWORD.max), &copied, null) != 0
-                    && copied > 0, "Cannot read project file");
+                    && copied > 0, Failure.runtime, "Cannot read project file");
             offset += copied;
         }
-        total += data.length;
-        project.sources[relative] = cast(string) data;
+        snapshot.add(relative, data);
     }
 
-    check(directory.length && !directory.canFind('\0'), "Invalid project root");
+    require(directory.length && !directory.canFind('\0'), Failure.runtime, "Invalid project root");
     import std.ascii : isAlpha;
 
     auto root = absolutePath(directory);
-    check(root.length >= 3 && isAlpha(root[0]) && root[1] == ':'
-            && (root[2] == '/' || root[2] == '\\')
-            && !root[2 .. $].canFind(':'), "Expected local drive project root");
+    require(root.length >= 3 && isAlpha(root[0]) && root[1] == ':'
+            && (root[2] == '/' || root[2] == '\\') && !root[2 .. $].canFind(':'),
+            Failure.runtime, "Expected local drive project root");
     walk(root, "", 0);
-    return project;
+    return snapshot.project;
 }
 
 // DUB source dependencies inherit the consumer's -unittest switch.

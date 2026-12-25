@@ -1,0 +1,12 @@
+BasedOnStyle: Google
+IndentWidth: 4
+AccessModifierOffset: -4
+ColumnLimit: 110
+SortIncludes: Never
+DerivePointerAlignment: false
+IndentCaseLabels: false
+SpacesBeforeTrailingComments: 1
+AllowShortBlocksOnASingleLine: Always
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse
+AllowShortLoopsOnASingleLine: true
+AllowShortCaseLabelsOnASingleLine: true

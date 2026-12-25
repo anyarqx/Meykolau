@@ -8,6 +8,7 @@ local notices = 0
 source.event:once(function(n: number)
 	notices += n
 end)
+
 local discarded = task.delay(500, function()
 	error("cancelled job ran")
 end)
@@ -23,6 +24,7 @@ local observed = false
 local subscription = finished.event:connect(function(amount)
 	observed = amount == sampled
 end)
+
 task.defer(function()
 	finished:emit(sampled)
 end)
@@ -31,3 +33,6 @@ assert(observed)
 assert(not pcall(readSensor, -1))
 subscription:disconnect()
 finished:close()
+local json = require("@std/json")
+local report = json.decode(json.encode({ total = sampled, notes = json.null }))
+assert(report.total == sampled and report.notes == json.null)

@@ -1,4 +1,5 @@
 """Inspect the effective CMake flags for every production COFF input."""
+
 import argparse
 import json
 from pathlib import Path

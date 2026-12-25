@@ -1,4 +1,7 @@
 """Install the pinned toolchain below build/tools and drive CMake and DUB with it."""
+
+from contextlib import contextmanager
+import errno
 from functools import cache
 import hashlib
 import json
@@ -23,6 +26,10 @@ BUILD = ROOT / "build"
 TOOLS = BUILD / "tools"
 WINDOWS = os.name == "nt"
 EXE = ".exe" if WINDOWS else ""
+if WINDOWS:
+    import msvcrt
+else:
+    import fcntl
 LOCK = json.loads((ROOT / "tools/toolchain.json").read_text())
 MACHINE = {"amd64": "x86_64", "arm64": "aarch64"}.get(platform.machine().lower(), platform.machine().lower())
 PLATFORM = platform.system().lower() + "-" + MACHINE
@@ -47,8 +54,7 @@ def require(*programs):
 
 
 def run(*args, timeout=300, **kwargs):
-    return subprocess.run(list(map(str, args)), cwd=ROOT, env=ENV, check=True,
-                          text=True, timeout=timeout, **kwargs)
+    return subprocess.run(list(map(str, args)), cwd=ROOT, env=ENV, check=True, text=True, timeout=timeout, **kwargs)
 
 
 def report(command):
@@ -79,8 +85,9 @@ def fetch_asset(asset, target):
                 with urllib.request.urlopen(asset["url"], timeout=90) as src, partial.open("wb") as out:
                     shutil.copyfileobj(src, out)
             except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
-                raise ValueError(f"Cannot download {asset['url']}: {error}. "
-                                 f"To work offline, save that file as {target}") from error
+                raise ValueError(
+                    f"Cannot download {asset['url']}: {error}. To work offline, save that file as {target}"
+                ) from error
             if not valid(partial):
                 raise ValueError(f"Checksum mismatch for {target.name}")
             partial.replace(target)
@@ -101,16 +108,18 @@ def verify_install(root, expected):
     for name, digest in expected.items():
         path = root / name
         if not path.resolve().is_relative_to(root.resolve()) or file_identity(path) != digest:
-            raise ValueError(f"Installed tool differs from verified archive at {path}. "
-                             "Delete it and run bootstrap again")
+            raise ValueError(
+                f"Installed tool differs from verified archive at {path}. Delete it and run bootstrap again"
+            )
 
 
-def extract(archive, dest, folder=None):
+def extract(archive, dest, folder=None, skipped=()):
     """Unpack a verified archive into an empty directory without leaving it."""
     if archive.suffix in (".xz", ".gz"):
         with tarfile.open(archive) as files:
-            files.extractall(dest, filter="data")
-    elif archive.suffix == ".zip":
+            members = [member for member in files if not member.name.startswith(skipped)]
+            files.extractall(dest, members, filter="data")
+    elif archive.suffix in (".zip", ".whl"):  # a wheel is a zip
         # Resolve both sides: Windows temporary paths may use short names,
         # and the tools directory may be reached through a junction.
         resolved_dest = dest.resolve()
@@ -123,9 +132,15 @@ def extract(archive, dest, folder=None):
         require("7z")
         listing = run("7z", "l", "-slt", "-ba", archive, capture_output=True).stdout
         paths = [Path(line[7:]) for line in listing.splitlines() if line.startswith("Path = ")]
-        if (not paths or any(path.is_absolute() or ".." in path.parts or path.parts[0] != folder
-                             or ":" in str(path) for path in paths)
-                or "Symbolic Link = " in listing or "Hard Link = " in listing):
+        if (
+            not paths
+            or any(
+                path.is_absolute() or ".." in path.parts or path.parts[0] != folder or ":" in str(path)
+                for path in paths
+            )
+            or "Symbolic Link = " in listing
+            or "Hard Link = " in listing
+        ):
             raise ValueError("Unexpected Windows toolchain layout")
         run("7z", "x", "-y", "-o" + str(dest), archive, stdout=subprocess.DEVNULL)
 
@@ -150,11 +165,21 @@ def install_tool(key, binary):
         candidate = stage / relative
         candidate.chmod(0o755)
         check_version(candidate, LOCK[key])
-        installed = TOOLS / relative.parts[0]
-        tree = stage / relative.parts[0]
+        top = relative.parts[0]
+        installed = TOOLS / top
+        tree = stage / top
         files = tree.rglob("*") if tree.is_dir() else [tree]
-        expected = {p.relative_to(stage).as_posix(): file_identity(p) for p in files
-                    if p.is_symlink() or p.is_file()}
+        expected = {p.relative_to(stage).as_posix(): file_identity(p) for p in files if p.is_symlink() or p.is_file()}
+        # Another version of the same tool left its receipt. Without one the files are of unknown origin.
+        replaced = [
+            other
+            for other in TOOLS.glob(key + "-*.install.json")
+            if any(Path(name).parts[0] == top for name in json.loads(other.read_text()))
+        ]
+        if installed.exists() and replaced:
+            installed.replace(stage / "replaced")
+        for other in replaced:
+            other.unlink()
         if installed.exists():
             verify_install(TOOLS, expected)
         else:
@@ -181,10 +206,12 @@ def prepare_source():
     if source.exists():
         return
     archive = TOOLS / "luau.tar.gz"
-    fetch_asset({"url": "https://codeload.github.com/luau-lang/luau/tar.gz/" + commit,
-                 "sha256": LOCK["sha256"]}, archive)
+    fetch_asset(
+        {"url": "https://codeload.github.com/luau-lang/luau/tar.gz/" + commit, "sha256": LOCK["sha256"]}, archive
+    )
     with tempfile.TemporaryDirectory(dir=TOOLS) as temp:
-        extract(archive, Path(temp))
+        # The paths of the upstream tests are too long for Windows below the package folder of DUB.
+        extract(archive, Path(temp), skipped=source.name + "/tests/")
         (Path(temp) / source.name).rename(source)
 
 
@@ -195,13 +222,54 @@ def bootstrap():
             install_tool(key, binary)
 
 
+@contextmanager
+def exclusive(path):
+    """Admit one process at a time. The system frees the lock of a process that ends in any way."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("ab") as file:
+        if not WINDOWS:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            yield
+            return
+
+        while True:
+            try:
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_LOCK, 1)
+                break
+            except OSError as error:
+                # Windows gives up after some seconds.
+                if error.errno != errno.EDEADLOCK:
+                    raise
+        try:
+            yield
+        finally:
+            file.seek(0)
+            msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 @cache
 def native():
+    """Build the archives that a consumer links. Several builds of DUB can ask for them at once."""
     require("cmake", "ninja")
+    with exclusive(BUILD / "native.lock"):
+        build_native()
+
+
+def build_native():
     prepare_source()
     dest = BUILD / "desktop"
-    run("cmake", "-S", ROOT, "-B", dest, "-G", "Ninja", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-        "-DCMAKE_BUILD_TYPE=RelWithDebInfo")
+    run(
+        "cmake",
+        "-S",
+        ROOT,
+        "-B",
+        dest,
+        "-G",
+        "Ninja",
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+        "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+    )
     run("cmake", "--build", dest, "--target", "meyko_bridge", JOBS, timeout=900)
     if WINDOWS:
         run(sys.executable, ROOT / "tools/test_crt.py", dest, "--objects")
@@ -210,5 +278,12 @@ def native():
 def dub(action, package, profile, *args):
     if not (package / "dub.selections.json").exists():
         run(DUB, "upgrade", "--root=" + str(package), "--skip-registry=all")
-    return run(DUB, action, "--root=" + str(package), "--compiler=" + str(LDC),
-               "--skip-registry=all", "--build=" + profile, *args)
+    return run(
+        DUB,
+        action,
+        "--root=" + str(package),
+        "--compiler=" + str(LDC),
+        "--skip-registry=all",
+        "--build=" + profile,
+        *args,
+    )

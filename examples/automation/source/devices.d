@@ -17,7 +17,7 @@ int units()
     @Expose @ReadOnly int capacity;
 }
 
-@Expose int output(int units)
+@Expose @Description("Describes what a device produced.") int output(int units)
 {
     return units;
 }

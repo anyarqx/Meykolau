@@ -1,6 +1,7 @@
 name "meykolau"
 description "Luau embedding for D"
 license "MIT"
+toolchainRequirements ldc=">=1.43.0"
 subPackage "limits"
 dependency "meykolau:limits" version="*"
 targetType "staticLibrary"
@@ -12,9 +13,12 @@ buildType "unittest-release" {
 }
 lflags "-L$PACKAGE_DIR/build/desktop/lib" platform="posix"
 lflags "/LIBPATH:$PACKAGE_DIR/build/desktop/lib" platform="windows-x86_64-ldc"
+lflags "/STACK:8388608" platform="windows-x86_64-ldc"
+preBuildCommands "python3 \"$PACKAGE_DIR/tools/dev.py\" native" platform="posix"
+preBuildCommands "python \"$PACKAGE_DIR/tools/dev.py\" native" platform="windows"
+extraDependencyFiles "native/bridge.cpp" "CMakeLists.txt" "tools/toolchain.json"
 extraDependencyFiles "build/desktop/lib/libmeyko_bridge.a" "build/desktop/lib/libLuau.Compiler.a" "build/desktop/lib/libLuau.Ast.a" "build/desktop/lib/libLuau.Bytecode.a" "build/desktop/lib/libLuau.VM.a" "build/desktop/lib/libLuau.Common.a" platform="posix"
 extraDependencyFiles "build/desktop/lib/meyko_bridge.lib" "build/desktop/lib/Luau.Compiler.lib" "build/desktop/lib/Luau.Ast.lib" "build/desktop/lib/Luau.Bytecode.lib" "build/desktop/lib/Luau.VM.lib" "build/desktop/lib/Luau.Common.lib" platform="windows-x86_64-ldc"
-extraDependencyFiles "std/task.luau" "std/signal.luau"
 
 configuration "library" {
     targetType "staticLibrary"

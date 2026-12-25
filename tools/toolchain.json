@@ -3,7 +3,22 @@
     "sha256": "0a57088d6fae0e1cad01fc7de6f8dfc0dafbeece10253c240549afeedfbea1f1",
     "ldc": "1.43.0",
     "dub": "1.43.0",
-    "lsp": "1.70.1",
+    "lsp": "1.71.0",
+    "stylua": "2.7.0",
+    "clang-format": "23.1.8",
+    "ruff": "0.17.8",
+    "dfmt": [
+        {
+            "url": "https://codeload.github.com/dlang-community/dfmt/tar.gz/refs/tags/v0.15.2",
+            "sha256": "baf8da47a743b0f4a27629bd42b3389a82e91e4d4f88b4ce9487dc15b1518f1f",
+            "folder": "dfmt-0.15.2"
+        },
+        {
+            "url": "https://codeload.github.com/dlang-community/libdparse/tar.gz/refs/tags/v0.25.1",
+            "sha256": "83825fda4ce67cac49e1bfdce0051a9e2499a5fadbf3a7f4d0853b487eaebc82",
+            "folder": "libdparse-0.25.1"
+        }
+    ],
     "hosts": {
         "linux-x86_64": {
             "ldc": {
@@ -12,8 +27,20 @@
                 "folder": "ldc2-1.43.0-linux-x86_64"
             },
             "lsp": {
-                "url": "https://github.com/JohnnyMorganz/luau-lsp/releases/download/1.70.1/luau-lsp-linux-x86_64.zip",
-                "sha256": "1a2ea1ae4f98f8946cefd970a4b54853e11ab4775e6932faa7f60cf920346567"
+                "url": "https://github.com/JohnnyMorganz/luau-lsp/releases/download/1.71.0/luau-lsp-linux-x86_64.zip",
+                "sha256": "8da6ed202c577bca5907ba40d43eb8f50c8807f427a866622c8831fdc11418c2"
+            },
+            "stylua": {
+                "url": "https://github.com/JohnnyMorganz/StyLua/releases/download/v2.7.0/stylua-linux-x86_64.zip",
+                "sha256": "0614b17b21f02f8ac6f39723c5a2f1920c3421ecefa4e5a79e0e7a871d821849"
+            },
+            "clang-format": {
+                "url": "https://files.pythonhosted.org/packages/1f/59/7b2f54f5ea4a46f6b89d9d514070202b5b75a7f7ca4c3da29376c1545bc3/clang_format-23.1.8-py2.py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+                "sha256": "c19d177badee30701cdfc7d943102a806bf8455bd5061efda2082f68752ef843"
+            },
+            "ruff": {
+                "url": "https://github.com/astral-sh/ruff/releases/download/0.17.8/ruff-x86_64-unknown-linux-gnu.tar.gz",
+                "sha256": "eb8f0373b712c82e328f85665d1db98ca3442c7e3a7bf6ba64bc9cbaaf94d5d5"
             }
         },
         "windows-x86_64": {
@@ -27,8 +54,20 @@
                 "sha256": "c1504731e30bb884c5c5e7b9a9a802c5f128a2a49f14227c8d1caef9ddf4cd87"
             },
             "lsp": {
-                "url": "https://github.com/JohnnyMorganz/luau-lsp/releases/download/1.70.1/luau-lsp-win64.zip",
-                "sha256": "64225b9738102a30de6ee09fb28e5a3827edc402ecf2a6364af570312468159f"
+                "url": "https://github.com/JohnnyMorganz/luau-lsp/releases/download/1.71.0/luau-lsp-win64.zip",
+                "sha256": "161e790671463b39b2f5060df1846c2e7cb1caa62bb579d0e49c695045cf1693"
+            },
+            "stylua": {
+                "url": "https://github.com/JohnnyMorganz/StyLua/releases/download/v2.7.0/stylua-windows-x86_64.zip",
+                "sha256": "137708771affeb81cafae6f16fdc34c8c180a9948f7fb1782379bc46edc43c50"
+            },
+            "clang-format": {
+                "url": "https://files.pythonhosted.org/packages/8a/e1/810fcf95de967f8c47a9bdbc0f40193da8f18682d330a4f808f9e6d7c177/clang_format-23.1.8-py2.py3-none-win_amd64.whl",
+                "sha256": "3d78c191de383c77c5e43d7405e15a2851220a1e2b99fb8626033612556d35f7"
+            },
+            "ruff": {
+                "url": "https://github.com/astral-sh/ruff/releases/download/0.17.8/ruff-x86_64-pc-windows-msvc.zip",
+                "sha256": "ed862f3aa59beac013c20006dc283b2b8db9ffe2eae04d2fbe36e2ada9c2bed0"
             }
         },
         "linux-aarch64": {
@@ -38,8 +77,20 @@
                 "folder": "ldc2-1.43.0-linux-aarch64"
             },
             "lsp": {
-                "url": "https://github.com/JohnnyMorganz/luau-lsp/releases/download/1.70.1/luau-lsp-linux-arm64.zip",
-                "sha256": "6062345b95124ca937b8c324b74bc3fddb1d6919ba133c58f8b17945ce1acbc2"
+                "url": "https://github.com/JohnnyMorganz/luau-lsp/releases/download/1.71.0/luau-lsp-linux-arm64.zip",
+                "sha256": "840f1a91119fccf677bedebc695bc7ec74cb72be130cab890d7dcc733517036b"
+            },
+            "stylua": {
+                "url": "https://github.com/JohnnyMorganz/StyLua/releases/download/v2.7.0/stylua-linux-aarch64.zip",
+                "sha256": "c5e4b625c4b2c64ba12b43e3ad762c379c8d61610e144500c29a35547eb83c32"
+            },
+            "clang-format": {
+                "url": "https://files.pythonhosted.org/packages/d5/c0/7d76834f44f2fbad0f71be3a8e97ce18b6b21b98878397b064d167721658/clang_format-23.1.8-py2.py3-none-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl",
+                "sha256": "295ee5bbfbf2b6f7746656a424d78fbe9131bcd66939c686b4c0fdf790d618f5"
+            },
+            "ruff": {
+                "url": "https://github.com/astral-sh/ruff/releases/download/0.17.8/ruff-aarch64-unknown-linux-gnu.tar.gz",
+                "sha256": "331d7d3e4a1c2f2faf54336f796c5b77f31befd57fab370b9eeec02b29c46e19"
             }
         }
     }

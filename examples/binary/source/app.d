@@ -15,16 +15,16 @@ void main(string[] args)
     auto vm = new VM;
     scope (exit)
         vm.close();
-    vm.registerDelegate("allocateBytes", (uint size) => transfer(vm.newBuffer(size)));
+    vm.registerFunction("allocateBytes", (uint size) => transfer(vm.newBuffer(size)));
     vm.registerFunction!invert();
     if (args.length == 2 && args[1] == "definitions")
     {
         import std.stdio : write;
 
-        write(vm.definitions);
+        write(vm.api.definitions);
         return;
     }
-    auto b = vm.execute!Buffer(import("process.luau"), "process.luau");
+    Buffer b = vm.execute!Buffer(import("process.luau"), "process.luau");
     scope (exit)
         b.release();
     enforce(vm.execute!bool(`return not pcall(invert, buffer.create(1), "0", 1)`,

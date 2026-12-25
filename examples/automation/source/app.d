@@ -7,12 +7,13 @@ import std.json : JSONValue;
 import std.stdio : write;
 
 private Completion!int outstanding;
+private Worker[] workers;
 
 void readSensor(bool threaded)(Completion!int result, int input)
 {
     if (!input)
     {
-        outstanding = result;
+        result.start({ outstanding = result; });
         return;
     }
     void complete()
@@ -24,50 +25,51 @@ void readSensor(bool threaded)(Completion!int result, int input)
     }
 
     static if (threaded)
-        (new Worker(&complete)).start();
+    {
+        result.start({ workers ~= new Worker(&complete).start(); });
+    }
     else
         complete();
-}
-
-void configure(bool threaded, R)(ref R registry)
-{
-    registry.registerModule!devices("@native/devices");
-    registry.registerAsync!(readSensor!threaded)("readSensor");
 }
 
 void simulate(bool threaded)(bool projection)
 {
     RuntimeOptions options;
-    options.wake = new WakeSignal;
+    auto wake = new WakeSignal;
+    options.wake = &wake.notify;
     auto runtime = new Runtime(options);
     scope (exit)
+    {
         runtime.close();
-    configure!threaded(runtime);
+        foreach (Worker worker; workers)
+            worker.join();
+    }
+    runtime.registerModule!devices("@native/devices");
+    runtime.vm.registerFunction!(readSensor!threaded)("readSensor");
     runtime.addModule("@project/controller.luau", import("controller.luau"));
     runtime.addModule("@project/main.luau", import("main.luau"));
+
     if (projection)
     {
-        ApiRegistry schema;
-        schema.includeRuntime();
-        configure!threaded(schema);
-        enforce(schema.json == runtime.vm.dumpApi && schema.definitions == runtime.vm.definitions
-                && schema.moduleStub("@native/devices") == runtime.vm.moduleStub("@native/devices"));
         write(JSONValue(runtime.analysisFiles()).toString);
         return;
     }
+
     auto ctx = runtime.context.child();
-    auto task = runtime.start(import("main.luau"), "@project/main.luau", ctx);
+    auto task = ctx.start(import("main.luau"), "@project/main.luau");
     foreach (tick; 0 .. 1000)
     {
         auto report = runtime.step(tick, StepBudget(16, 100.msecs));
         if (!report.pending)
             break;
+
         static if (threaded)
             if (report.pendingExternal && !report.ready && report.nextWake.isNull)
-                enforce(options.wake.wait(2000.msecs), "Sensor timed out");
+                enforce(wake.wait(2000.msecs), "Sensor timed out");
     }
+
     enforce(task.status == TaskStatus.completed, task.diagnostic.message);
-    auto idle = runtime.start("readSensor(0)", "@project/idle.luau", ctx);
+    auto idle = ctx.start("readSensor(0)", "@project/idle.luau");
     runtime.step(1000, 1);
     enforce(idle.status == TaskStatus.waiting && outstanding !is null);
     ctx.close();

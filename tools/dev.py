@@ -1,4 +1,5 @@
 """Build and exercise the embedding. Every command first installs what it needs under build/."""
+
 import argparse
 import json
 import os
@@ -9,8 +10,25 @@ import sys
 import tempfile
 import threading
 
-from toolchain import (BUILD, ENV, EXAMPLE, EXE, JOBS, LDC, LSP, ROOT, WINDOWS,
-                       bootstrap, dub, native, report, require, run)
+import format as formatting
+from toolchain import (
+    BUILD,
+    ENV,
+    EXAMPLE,
+    EXE,
+    JOBS,
+    LDC,
+    LSP,
+    ROOT,
+    TOOLS,
+    WINDOWS,
+    bootstrap,
+    dub,
+    native,
+    report,
+    require,
+    run,
+)
 
 IMPORTS = ["-I" + str(ROOT / "source"), "-I" + str(ROOT / "limits/source"), "-J" + str(ROOT / "std")]
 
@@ -18,21 +36,35 @@ IMPORTS = ["-I" + str(ROOT / "source"), "-I" + str(ROOT / "limits/source"), "-J"
 REJECTIONS = {
     "aliases": "Enum aliases need an explicit codec",
     "ambiguous": "Ambiguous Luau overload",
-    "codecwire": "Codec wire must contain only copied data",
+    "codecwire": "echo, parameter value: Codec wire must contain only copied data",
     "collision": "Member name collision",
     "defaultoverlap": "Ambiguous Luau overload",
     "dynamicdefault": "static variable `current` cannot be read at compile time",
     "freeoverloads": "require explicit @Expose",
     "hidden": "Exposed member must be public",
-    "lazyarg": "Unsupported parameter storage",
-    "nestedtransfer": "Wrap the complete callback result",
-    "outarg": "Unsupported parameter storage",
-    "pointer": "Unsupported",
+    "lazyarg": "read, parameter n: Unsupported parameter storage",
+    "modulealias": "Weight: An alias cannot be published. Put @Expose on Load itself, with @ScriptName",
+    "modulecodec": "Load: A type with a codec crosses as its wire type",
+    "modulehidden": "units: Exposed member must be public",
+    "moduleinstance": "units: A module has no object to use it with. Make it static",
+    "moduleinterface": "Load: Scripts cannot use an interface",
+    "moduleproperty": "A module publishes only the methods of an object",
+    "modulerecord": "Load: The signatures that use a @ScriptRecord describe it",
+    "moduletemplate": "same: Scripts cannot choose the arguments of a template",
+    "moduleunmarked": "Load: Expected an enum, a @ScriptClass or a @ScriptValue",
+    "nestedtransfer": "ambiguousResult, result: Wrap the complete callback result",
+    "outarg": "clear, parameter n: Unsupported parameter storage",
+    "pointer": "nativePointer, parameter address: Unsupported binding type",
     "propertypair": "Incompatible or unexposed property setter",
-    "reference": "Unsupported parameter storage",
+    "reference": "modify, parameter value: Unsupported parameter storage",
+    "shapereceiver": "The first parameter of a member of a shape is its Part: grow",
+    "sharedresult": "Completion payload needs immutable or independent storage",
     "tableoverlap": "Ambiguous Luau overload",
-    "uncoded": "Unsupported binding type",
+    "twoanswers": "answers only through its Completion",
+    "uncoded": "consume, parameter value: Unsupported binding type: Record",
     "unsafevalue": "plain scalar storage",
+    "valueoverlap": "Ambiguous Luau overload",
+    "variants": "area, parameter shape: Scripts cannot tell these variants apart: Circle, Square",
 }
 
 
@@ -64,6 +96,7 @@ def check_cli(cli):
         run(cli, "check", entry, "--root", project, timeout=30)
     if json.loads(run(cli, "dump-api", "--format", "json", capture_output=True).stdout)["schemaVersion"] != 1:
         raise ValueError("Unexpected CLI API schema")
+    check_usage(cli)
     with tempfile.TemporaryDirectory() as fixture:
         entry = Path(fixture) / "entry.luau"
         entry.write_text('task.spawn(function() error("child failure") end)')
@@ -74,9 +107,74 @@ def check_cli(cli):
         printed = run(cli, "run", entry.name, "--root", fixture, capture_output=True, timeout=15).stdout
         if printed.splitlines() != [str(i) for i in range(1, 5001)]:
             raise ValueError("The CLI discarded script output")
+        entry.write_text("task.wait()\ncoroutine.wrap(function() end)()")
+        run(cli, "run", entry.name, "--root", fixture, timeout=10)
+        check_simulated_tests(cli)
         (Path(fixture) / "projection.d.luau").write_text('error("analysis stub executed")')
         entry.write_text('assert(not pcall(require,"./projection"))')
         run(cli, "run", entry.name, "--root", fixture, timeout=10)
+
+
+def check_usage(cli):
+    """A wrong command line names its mistake before the help."""
+    mistakes = {
+        (): "Missing command",
+        ("build",): "Unknown command: build",
+        ("run", "--root", "."): "Missing ENTRY.luau",
+        ("check", "entry.luau"): "Missing --root DIRECTORY",
+        ("test",): "Missing --root DIRECTORY",
+        ("test", "--root"): "Missing value after --root",
+        ("test", "extra", "--root", "."): "Unexpected argument: extra",
+        ("run", "entry.luau", "--root", ".", "--limit", "1"): "Unknown option: --limit",
+        ("test", "--root", ".", "--limit", "0"): "Expected a positive number of seconds after --limit: 0",
+        ("test", "--root", ".", "--limit", "soon"): "Expected a positive number of seconds after --limit: soon",
+        ("dump-api", "--format", "xml"): "Unknown format: xml",
+    }
+    help = run(cli, "--help", capture_output=True).stdout
+    for arguments, mistake in mistakes.items():
+        result = subprocess.run([cli, *arguments], text=True, capture_output=True, timeout=15)
+        if result.returncode != 1 or result.stdout or result.stderr != mistake + "\n\n" + help:
+            raise ValueError(f"Unexpected answer to {arguments}: {result.stdout}{result.stderr}")
+    if (
+        run(cli, "dump-api", capture_output=True).stdout
+        != run(cli, "dump-api", "--format", "markdown", capture_output=True).stdout
+    ):
+        raise ValueError("dump-api does not print Markdown by default")
+
+
+def check_simulated_tests(cli):
+    """Tests run on a clock that jumps, and one that never ends does not stop the others."""
+    sources = {
+        "test_endless.luau": "while true do task.wait(1) end",
+        "test_forever.luau": 'require("@std/signal").new().event:wait()',
+        "test_long.luau": "local before = 0 before += task.wait(86400) task.delay(3600, function() before += 1 end)"
+        " task.wait(7200) assert(before == 86401)",
+        "test_throws.luau": 'error("intended")',
+    }
+    with tempfile.TemporaryDirectory() as fixture:
+        for name, source in sources.items():
+            (Path(fixture) / name).write_text(source)
+        command = [cli, "test", "--root", fixture, "--limit", "1"]
+        result = subprocess.run(command, text=True, capture_output=True, timeout=60)
+        expected = [
+            "FAIL test_endless.luau",
+            "FAIL test_forever.luau",
+            "ok   test_long.luau",
+            "FAIL test_throws.luau",
+            "4 test entries, 3 failed",
+        ]
+        reasons = ("ran longer than", "waits forever", "intended")
+        if result.returncode != 1 or result.stdout.splitlines() != expected:
+            raise ValueError("Unexpected test report: " + result.stdout + result.stderr)
+        if any(reason not in result.stderr for reason in reasons):
+            raise ValueError("Missing test failure reasons: " + result.stderr)
+
+        # Nothing runs until every source compiles.
+        for name in ("broken.luau", "test_broken.luau"):
+            (Path(fixture) / name).write_text("local =")
+        result = subprocess.run(command, text=True, capture_output=True, timeout=60)
+        if result.returncode != 1 or result.stdout or result.stderr.count("broken.luau:1:") != 2:
+            raise ValueError("Unexpected compilation report: " + result.stdout + result.stderr)
 
 
 def refuse(cli, entry, root, reason):
@@ -99,7 +197,7 @@ def check_confinement(cli):
         else:
             link.symlink_to(outside, target_is_directory=True)
         try:
-            refuse(cli, entry, root, "linked project entry")
+            refuse(cli, entry, root, "linked project entry: linked")
         finally:
             if WINDOWS:
                 link.rmdir()
@@ -111,8 +209,7 @@ def check_confinement(cli):
         os.link(sentinel, hard)
         entry.write_text('assert(require("./source") == "hardlink")')
         run(cli, "run", entry.name, "--root", root, timeout=10)
-        refuse(cli, entry, hard, "Expected regular project file" if WINDOWS else
-               "Cannot open authorized project root")
+        refuse(cli, entry, hard, "Expected regular project file" if WINDOWS else "Cannot open authorized project root")
         if not WINDOWS:
             fifo = root / "unrelated"
             os.mkfifo(fifo)
@@ -121,25 +218,44 @@ def check_confinement(cli):
             check_mutation(cli, root, outside)
 
 
+def copy_package(target):
+    """Copy the package as DUB fetches it, without native archives. Only the verified download is reused."""
+    shutil.copytree(ROOT, target, ignore=lambda folder, names: {"build", ".git", ".dub"} & set(names))
+    (target / "build/tools").mkdir(parents=True)
+    shutil.copy2(TOOLS / "luau.tar.gz", target / "build/tools")
+    return target
+
+
 def check_consumer(profile):
     """An application finds the package from a folder of its own, also with spaces in the path."""
     with tempfile.TemporaryDirectory(prefix="Independent embedding consumer ") as directory:
-        package = Path(directory)
-        (package / "dub.sdl").write_text(f'name "separate"\ndependency "meykolau" path="{ROOT.as_posix()}"\n')
-        (package / "source").mkdir()
-        (package / "source/app.d").write_text(
-            'import meykolau; import std.exception : enforce; void main() { auto vm = new VM; '
-            'scope(exit) vm.close(); vm.registerDelegate("bytes", () => transfer(vm.newBuffer(8))); '
-            'enforce(vm.execute!int("return buffer.len(bytes())","consumer") == 8); }')
+        package = Path(directory) / "application"
+        library = copy_package(Path(directory) / "library") if profile == "debug" else ROOT
+        (package / "source").mkdir(parents=True)
+        (package / "dub.sdl").write_text(f'name "separate"\ndependency "meykolau" path="{library.as_posix()}"\n')
+        shutil.copyfile(ROOT / "tests/consumer.d", package / "source/app.d")
         dub("run", package, profile)
+        for place in ("function", "sink", "converter"):
+            result = subprocess.run([package / ("separate" + EXE), place], text=True, capture_output=True, timeout=30)
+            if not result.returncode or any(part not in result.stderr for part in (f"Broken {place}", "app.d(")):
+                raise ValueError(f"An Error in a {place} left no report: {result.returncode} {result.stderr}")
+
+
+def check_single_command():
+    """A build without DUB can compile an application together with the library."""
+    sources = [*sorted((ROOT / "source").rglob("*.d")), *sorted((ROOT / "limits/source").rglob("*.d"))]
+    run(LDC, "-o-", *IMPORTS, ROOT / "tests/consumer.d", *sources)
 
 
 def check_rejections():
     """Unsupported bindings fail to compile with a message that names the reason."""
     for name, reason in REJECTIONS.items():
-        result = subprocess.run([LDC, "-c", *IMPORTS, "-of=" + str(BUILD / (name + ".o")),
-                                 ROOT / "tests/compilefail" / (name + ".d")],
-                                capture_output=True, text=True, timeout=30)
+        result = subprocess.run(
+            [LDC, "-c", *IMPORTS, "-of=" + str(BUILD / (name + ".o")), ROOT / "tests/compilefail" / (name + ".d")],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
         if result.returncode != 1 or reason not in result.stderr:
             raise ValueError(f"Unexpected compile-fail result for {name}: {result.stderr}")
 
@@ -169,10 +285,16 @@ def check_mutation(cli, root, outside):
     worker.start()
     try:
         for _ in range(12):
-            result = subprocess.run([cli, "run", "child.luau", "--root", root],
-                                    capture_output=True, text=True, timeout=10)
-            if result.returncode and (result.returncode != 1 or not any(reason in result.stderr for reason in
-                    ("linked project entry", "Project entry changed during snapshot"))):
+            result = subprocess.run(
+                [cli, "run", "child.luau", "--root", root], capture_output=True, text=True, timeout=10
+            )
+            if result.returncode and (
+                result.returncode != 1
+                or not any(
+                    reason in result.stderr
+                    for reason in ("linked project entry", "Project entry changed during snapshot")
+                )
+            ):
                 raise ValueError("Unexpected result during project rotation: " + result.stderr)
     finally:
         stopping.set()
@@ -186,18 +308,31 @@ def check_definitions():
     definitions = BUILD / "example.d.luau"
     with definitions.open("w") as out:
         run(EXAMPLE / ("embedding" + EXE), "definitions", stdout=out)
-    analyzer = [LSP, "analyze", "--flag:LuauSolverV2=true", "--platform=standard",
-                "--definitions=@host=" + str(definitions)]
+    analyzer = [
+        LSP,
+        "analyze",
+        "--flag:LuauSolverV2=true",
+        "--platform=standard",
+        "--definitions=@host=" + str(definitions),
+    ]
     run(*analyzer, EXAMPLE / "consumer.luau")
-    diagnostic = reject(analyzer, ROOT / "tests/analysis/negative.luau", range(2, 14))
+    diagnostic = reject(analyzer, ROOT / "tests/analysis/negative.luau", [*range(2, 15), 17, 19, 20])
     for reason in ("read-only", "missing", "sample", "overload"):
         if reason not in diagnostic.lower():
             raise ValueError("Wrong diagnostic reason: " + diagnostic)
     editor_docs = BUILD / "editor-docs.json"
     with editor_docs.open("w", encoding="utf-8") as out:
         run(EXAMPLE / ("embedding" + EXE), "editor-docs", stdout=out)
-    run(sys.executable, ROOT / "tools/editor.py", LSP, definitions, EXAMPLE / "consumer.luau",
-        editor_docs, "embedding", timeout=15)
+    run(
+        sys.executable,
+        ROOT / "tools/editor.py",
+        LSP,
+        definitions,
+        EXAMPLE / "consumer.luau",
+        editor_docs,
+        "embedding",
+        timeout=15,
+    )
     for format, filename in [("json", "api.json"), ("markdown", "reference.md")]:
         first = run(EXAMPLE / ("embedding" + EXE), format, capture_output=True).stdout
         second = run(EXAMPLE / ("embedding" + EXE), format, capture_output=True).stdout
@@ -224,8 +359,16 @@ def check_projection(profile):
             target.write_text(source, encoding="utf-8")
         checked = [*analyzer, "--definitions=@host=" + str(workspace / "api.d.luau")]
         run(*checked, *sorted((workspace / "project").rglob("*.luau")))
-        run(sys.executable, ROOT / "tools/editor.py", LSP, workspace / "api.d.luau",
-            workspace / "project/main.luau", workspace / "api-docs.json", "automation", timeout=15)
+        run(
+            sys.executable,
+            ROOT / "tools/editor.py",
+            LSP,
+            workspace / "api.d.luau",
+            workspace / "project/main.luau",
+            workspace / "api-docs.json",
+            "automation",
+            timeout=15,
+        )
         bad = workspace / "modulesNegative.luau"
         shutil.copyfile(ROOT / "tests/analysis" / bad.name, bad)
         diagnostic = reject(checked, bad, (4, 5, 6))
@@ -256,29 +399,69 @@ def sanitize():
     # The listed upstream functions convert a number to int before they check its range.
     # Every other check, and every other function, covers upstream too.
     ignored = ROOT / "tests/sanitize.ignore"
-    run("cmake", "-G", "Ninja", "-S", ROOT, "-B", dest, "-DCMAKE_BUILD_TYPE=Debug",
-        "-DCMAKE_CXX_COMPILER=clang++", "-DCMAKE_C_COMPILER=clang",
-        "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer "
-        f'-fsanitize-ignorelist="{ignored}"')
+    run(
+        "cmake",
+        "-G",
+        "Ninja",
+        "-S",
+        ROOT,
+        "-B",
+        dest,
+        "-DCMAKE_BUILD_TYPE=Debug",
+        "-DCMAKE_CXX_COMPILER=clang++",
+        "-DCMAKE_C_COMPILER=clang",
+        f'-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer -fsanitize-ignorelist="{ignored}"',
+    )
     run("cmake", "--build", dest, "--target", "meyko_bridge", "allocator_test", JOBS, timeout=900)
     ENV["UBSAN_OPTIONS"] = "halt_on_error=1"
     run(dest / "allocator_test", timeout=30)
-    run(LDC, "-unittest", "-d-version=MeykolauTests", "-main", "-g", "-gcc=clang++", "-Xcc=-fsanitize=address,undefined",
-        *IMPORTS, "-of=" + str(dest / "host-tests"),
-        *sorted((ROOT / "source/meykolau").glob("*.d")), *sorted((ROOT / "limits/source/meykolau").glob("*.d")), "-L-L" + str(dest / "lib"),
-        *["-L-l" + n for n in ("meyko_bridge", "Luau.Compiler", "Luau.Ast", "Luau.Bytecode",
-                               "Luau.VM", "Luau.Common", "stdc++")])
+    run(
+        LDC,
+        "-unittest",
+        "-d-version=MeykolauTests",
+        "-main",
+        "-g",
+        "-gcc=clang++",
+        "-Xcc=-fsanitize=address,undefined",
+        *IMPORTS,
+        "-of=" + str(dest / "host-tests"),
+        *sorted((ROOT / "source/meykolau").glob("*.d")),
+        *sorted((ROOT / "limits/source/meykolau").glob("*.d")),
+        "-L-L" + str(dest / "lib"),
+        *[
+            "-L-l" + n
+            for n in ("meyko_bridge", "Luau.Compiler", "Luau.Ast", "Luau.Bytecode", "Luau.VM", "Luau.Common", "stdc++")
+        ],
+    )
+    # Without optimization a level of native recursion takes a hundred times more stack than in an application.
+    import resource
+
+    _, most = resource.getrlimit(resource.RLIMIT_STACK)
+    wanted = 64 << 20
+    resource.setrlimit(resource.RLIMIT_STACK, (wanted if most == resource.RLIM_INFINITY else min(wanted, most), most))
     run(dest / "host-tests", timeout=300)
+
+
+def unit():
+    """The fast loop while editing: formatting and the unit tests of both packages."""
+    formatting.apply(write=False)
+    native()
+    dub("test", ROOT / "limits", "unittest")
+    dub("test", ROOT, "unittest")
 
 
 def verify():
     run(sys.executable, ROOT / "tools/test_dev.py")
     test("debug")
+    check_single_command()
     check_rejections()
     check_definitions()
     check_projection("debug")
     test("release")
-    if run(EXAMPLE / ("embedding" + EXE), "definitions", capture_output=True).stdout != (BUILD / "example.d.luau").read_text():
+    if (
+        run(EXAMPLE / ("embedding" + EXE), "definitions", capture_output=True).stdout
+        != (BUILD / "example.d.luau").read_text()
+    ):
         raise ValueError("Profile-dependent API projection")
 
 
@@ -293,13 +476,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, action, purpose in (
-            ("native", native, "build the archives that an application links"),
-            ("bootstrap", bootstrap, "install the pinned compiler and language server"),
-            ("verify", verify, "run every test in both profiles"),
-            ("sanitize", sanitize, "run the tests over an instrumented native side"),
-            ("bench", bench, "print current costs")):
+        ("native", native, "build the archives that an application links"),
+        ("bootstrap", bootstrap, "install the pinned compiler and language server"),
+        ("unit", unit, "check the format and run the unit tests, while editing"),
+        ("verify", verify, "run every test in both profiles"),
+        ("sanitize", sanitize, "run the tests over an instrumented native side"),
+        ("bench", bench, "print current costs"),
+    ):
         commands.add_parser(name, help=purpose).set_defaults(action=action)
-    action = parser.parse_args().action
+    format_command = commands.add_parser("format", help="format every source in place")
+    format_command.add_argument("--check", action="store_true", help="only report what is not formatted")
+    format_command.set_defaults(action=lambda: formatting.apply(write=not options.check))
+    options = parser.parse_args()
+    action = options.action
     if action is not native:
         bootstrap()
     action()

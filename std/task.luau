@@ -12,84 +12,129 @@ export type TaskLibrary = {
 -- End public types
 -- Installed before seal. Scheduler admission and timing are owned by D.
 local create, resume, close = coroutine.create, coroutine.resume, coroutine.close
-local managed = setmetatable({}, { __mode = "k" })
+local yield, unpack = coroutine.yield, table.unpack
+
+-- What the scheduler holds until a task starts: a function, its arguments and the cell of its
+-- handle. The listeners of one event share a job.
+type Job = { n: number, cell: Cell?, [number]: any }
+-- What a handle shows. It never leads to the job, whose values can refer to the handle.
+type Cell = { status: string }
+
+-- Coroutines that run one task after another. The scheduler reads `running` to know whether a
+-- script waits in its own task, and never ends one that is idle.
+type Executors = { running: thread | false, idle: { thread } }
+local capacity = 64
+local managed: { [thread]: boolean } = setmetatable({}, { __mode = "k" }) :: any
 local ids = setmetatable({}, { __mode = "k" })
-local waiting = {}
-local active: thread? = nil
 
-coroutine.resume = function<A..., R...>(co: thread, ...: A...): (boolean, R...)
-	if managed[co] then
-		error("Managed coroutine")
-	end
-	return resume(co, ...)
-end
-coroutine.close = function(co)
-	if managed[co] then
-		error("Managed coroutine")
-	end
-	return close(co)
-end
-
-local function requireSuspendable(operation: string)
-	if not active or coroutine.running() ~= active or not coroutine.isyieldable() then
-		error(operation .. " requires a yieldable managed coroutine")
-	end
-end
-
-return function(admit, arm, cancel, reportError, threads, checkpoint, joinTask)
-	local function driver(fn, ...)
-		local co: thread
-		if select("#", ...) == 0 then
-			co = create(fn)
-		else
-			local args = table.pack(...)
-			co = create(function()
-				fn(table.unpack(args, 1, args.n))
-			end)
+-- `wait`, `checkpoint` and `joinTask` suspend natively. The scheduler verifies the coroutine. `fail`
+-- raises an error of the host with a code.
+return function(admit, wait, cancel, reportError, checkpoint, joinTask, import, fail)
+	coroutine.resume = function<A..., R...>(co: thread, ...: A...): (boolean, R...)
+		if managed[co] then
+			fail("runtime", "Managed coroutine")
 		end
+		return resume(co, ...)
+	end
+	coroutine.close = function(co)
+		if managed[co] then
+			fail("runtime", "Managed coroutine")
+		end
+		return close(co)
+	end
+
+	-- Parking a finished task must not need memory, so the slots exist from the start.
+	local executors: Executors = { running = false, idle = table.create(capacity) :: any }
+	local idle, spare = executors.idle, 0
+	-- What an executor yields between two tasks. No script can reach it.
+	local parked = table.freeze({})
+
+	local function perform(fn, ...)
+		fn(...)
+	end
+
+	-- The frame of a task is gone when its executor parks, so nothing of the task stays behind.
+	local function serve()
+		while true do
+			perform(yield(parked))
+		end
+	end
+
+	-- Run a task until its next wait and report whether it ended. An executor that fails, or that the
+	-- scheduler interrupts, does not get back to the reserve.
+	local function run(co: thread, job: Job?, ...): boolean
+		local cell = job and job.cell
+		executors.running = co
+		if cell then
+			cell.status = "running"
+		end
+
+		local ok, reason = resume(co, ...)
+		if not ok then
+			reportError(co, reason)
+		end
+		executors.running = false
+
+		local ended = reason == parked
+		if ended and spare < capacity then
+			spare += 1
+			idle[spare] = co
+		end
+		if cell then
+			cell.status = if ended then "completed" else "waiting"
+		end
+		return ended
+	end
+
+	local function open(): thread
+		local co = create(serve)
 		managed[co] = true
-		local function run(...)
-			active = co
-			local ok, token = resume(co, ...)
-			active = nil
-			if not ok then
-				reportError(co, token)
-			end
-			if coroutine.status(co) == "dead" then
-				return true
-			end
-			if token ~= waiting then
-				error("Unexpected managed yield")
-			end
-			return false
+		resume(co)
+		return co
+	end
+
+	-- Start a task and return its executor if it waits. A listener receives its identity first.
+	local function start(job: Job, listener: number?): thread?
+		local co: thread
+		if spare > 0 then
+			co = idle[spare]
+			idle[spare] = nil
+			spare -= 1
+		else
+			co = open()
 		end
-		threads[run] = co
-		return run
+
+		local ended
+		if listener then
+			ended = run(co, job, job[1], listener, unpack(job, 2, job.n))
+		else
+			ended = run(co, job, unpack(job, 1, job.n))
+		end
+		return if ended then nil else co
 	end
 
 	local function schedule(mode, delay, fn, ...)
-		if not active or coroutine.running() ~= active then
-			error("Task requires managed caller")
-		end
 		if type(fn) ~= "function" then
-			error("Expected task function")
+			fail("argument", "Expected task function")
 		end
-		local args = table.pack(...)
-		local state = { status = "ready" }
-		local meta = { __index = state }
+
+		local cell: Cell = { status = "ready" }
+		local meta = { __index = cell }
 		local handle = table.freeze(setmetatable({}, meta))
 		meta.__metatable = "protected"
 		table.freeze(meta)
 		ids[handle] = 0 -- reserve the weak-table entry before publishing the task
-		ids[handle] = admit(
-			driver(function()
-				fn(table.unpack(args, 1, args.n))
-			end),
-			state,
-			mode,
-			delay
-		)
+		ids[handle] = admit({ n = select("#", ...) + 1, cell = cell, fn, ... }, mode, delay)
 		return handle
+	end
+
+	local function identify(handle): number
+		local id = ids[handle]
+		if not id then
+			fail("argument", "Invalid task handle")
+		end
+
+		return id
 	end
 	local task: TaskLibrary = {
 		spawn = function(fn, ...)
@@ -101,56 +146,30 @@ return function(admit, arm, cancel, reportError, threads, checkpoint, joinTask)
 		delay = function(seconds, fn, ...)
 			return schedule(2, seconds, fn, ...)
 		end,
-		wait = function(seconds)
-			requireSuspendable("Wait")
-			arm(if seconds == nil then 0 else seconds)
-			return coroutine.yield(waiting)
-		end,
+		wait = wait,
 		join = function(handle)
-			requireSuspendable("Join")
-			local id = ids[handle]
-			if not id then
-				error("Invalid task handle")
-			end
+			local id = identify(handle)
 			local status = handle.status
+
 			if status == "completed" or status == "cancelled" or status == "failed" then
 				return status
 			end
-			joinTask(id)
-			return coroutine.yield(waiting)
+			return joinTask(id)
 		end,
-		checkpoint = function()
-			requireSuspendable("Checkpoint")
-			checkpoint()
-			coroutine.yield(waiting)
-		end,
+		checkpoint = checkpoint,
 		cancel = function(handle)
-			local id = ids[handle]
-			if not id then
-				error("Invalid task handle")
-			end
-			cancel(id)
+			cancel(identify(handle))
 		end,
 	}
-	local function wrapAsync(start, reject)
-		return function(...)
-			requireSuspendable("Async call")
-			start(...)
-			local ok, result = coroutine.yield(waiting)
-			if not ok then
-				reject(result)
-			end
-			return result
+
+	-- The host starts a module here, so that the task itself imports it.
+	local function launch(id: string, ...)
+		local entry = import(id)
+		if type(entry) ~= "function" then
+			fail("moduleLoad", `Module {id} does not return a function`)
 		end
+		entry(...)
 	end
-	local function waitSignal(armSignal, timeout)
-		requireSuspendable("Signal wait")
-		armSignal(timeout)
-		local ok, result = coroutine.yield(waiting)
-		if not ok then
-			error(result, 0)
-		end
-		return table.unpack(result, 1, result.n)
-	end
-	return table.freeze(task), driver, wrapAsync, waitSignal
+
+	return table.freeze(task), executors, table.pack, start, run, launch
 end

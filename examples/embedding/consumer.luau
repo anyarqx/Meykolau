@@ -19,4 +19,17 @@ assert(sum.amount == 3)
 assert(calibration[1][2] == 2)
 
 local batch = calibrated({ unit = "V", readings = { 2, 3 } })
+local accepted, failure = pcall(Device.new, 0 / 0)
+assert(not accepted and typeof(failure) == "HostError" and failure.code == "argument")
 assert(batch.readings[2] == 6 and table.isfrozen(batch) and table.isfrozen(batch.readings))
+
+local found = probe(3)
+if found.kind == "hit" then
+	local distance: number = found.distance
+	assert(distance == 3)
+else
+	local reason: string = found.reason
+	error(reason)
+end
+local known: Hit = { kind = "hit", distance = 1 }
+assert(known.distance == 1)

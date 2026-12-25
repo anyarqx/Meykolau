@@ -2,7 +2,7 @@ module meykolau.native;
 
 package(meykolau):
 struct State;
-alias Entry = extern (C) int function(void*, State*, char*, size_t) nothrow;
+alias Entry = extern (C) int function(void*, State*, int, char*, size_t) nothrow;
 
 /// Value tags of the pinned Luau revision.
 enum Tag : int
@@ -41,7 +41,22 @@ enum OpCode : int
     weakKeys,
     tableMeta,
     boundedCount,
-    retireThread
+    managedThread,
+    field,
+    typeMeta,
+    clone,
+    record,
+    list,
+    fill,
+    fillPairs
+}
+
+/// One field of a record. Without a constant text its value is on the stack.
+struct RecordField
+{
+    const(char)* name;
+    const(char)* constant;
+    size_t size;
 }
 
 /// States of a cancellation token.
@@ -59,6 +74,9 @@ enum Status : int
     cancelled = -1,
     outOfMemory = 4
 }
+
+/// The result of an `Entry` that leaves its coroutine waiting.
+enum int suspended = int.min;
 
 /// Results of `mx_compile`.
 enum CompileStatus : int
@@ -100,13 +118,20 @@ extern (C) nothrow @nogc
     State* mx_open(size_t, size_t);
     void mx_close(State*);
     int mx_op(State*, Operation*, int);
+    State* mx_reserve(State*);
+    int mx_shelter(State*, int);
+    bool* mx_refused(State*);
+    int mx_retire(State*, int, int, int, int, const(char)*);
     int mx_call(State*, int, long, char*, size_t, char*, size_t);
-    const(char)* mx_failure(State*, int*);
-    void mx_failure_site(State*, const(char)*, size_t, const(char)*, size_t);
+    const(char)* mx_failure(State*, int*, const(char)**);
+    void mx_failure_site(State*, const(char)*, size_t, const(char)*, size_t,
+            const(char)*, size_t);
     const(char)* mx_caller(State*);
     int mx_release(State*, long*, size_t*);
     int mx_copyvalue(State*, int, int, void*, size_t);
     long mx_object(State*, int);
+    const(char)* mx_errortext(State*, int);
+    int mx_copytype(State*, int);
     void mx_getref(State*, int);
     CompileStatus mx_compile(const(char)*, size_t, int, char**, size_t*);
     void mx_free(void*);
@@ -120,9 +145,9 @@ extern (C) nothrow @nogc
     int lua_gettop(State*);
     void lua_settop(State*, int);
     int lua_checkstack(State*, int);
+    int lua_isyieldable(State*);
     int lua_objlen(State*, int);
     int lua_rawiter(State*, int, int);
-    void lua_insert(State*, int);
     Tag lua_type(State*, int);
     const(void)* lua_topointer(State*, int);
     int lua_toboolean(State*, int);
@@ -163,6 +188,10 @@ private size_t[] sharedLayout() @safe pure nothrow
     ];
     static foreach (code; EnumMembers!OpCode)
         values ~= code;
+    values ~= [
+        RecordField.sizeof, RecordField.constant.offsetof,
+        RecordField.size.offsetof, suspended
+    ];
     return values;
 }
 

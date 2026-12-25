@@ -50,15 +50,16 @@ void persistent()
     scope (exit)
         rt.close();
     rt.vm.register!Meter();
-    rt.registerAsync!reply();
+    rt.vm.registerFunction!reply();
     auto roots = rt.vm.referenceCount;
     sample("idle-step", 1000, {
         foreach (i; 0 .. 1000)
             enforce(rt.step(0, 32).pending == 0);
     });
-    foreach (fanout; [0, 8, 64])
+
+    foreach (int fanout; [0, 8, 64])
     {
-        auto source = rt.newSignal!int();
+        Signal!int source = rt.context.newSignal!int();
         scope (exit)
             source.close();
         int delivered;
@@ -66,27 +67,30 @@ void persistent()
         foreach (i; 0 .. fanout)
             listeners ~= source.connect((int x) { delivered += x; });
         scope (exit)
-            foreach (listener; listeners)
+            foreach (Connection listener; listeners)
                 listener.disconnect();
         sample("persistent-emit-" ~ fanout.to!string, 32, {
             int before = delivered;
+
             foreach (i; 0 .. 32)
             {
                 source.emit(1);
                 rt.step(0, 128);
             }
+
             enforce(delivered - before == 32 * fanout);
         });
     }
-    auto stream = rt.newSignal!int();
+    Signal!int stream = rt.context.newSignal!int();
     sample("connection-churn", 256, {
         foreach (i; 0 .. 256)
             stream.connect((int x) {}).disconnect();
         rt.vm.collect();
         enforce(!rt.stats.connections);
     });
+
     stream.close();
-    foreach (count; [16, 128, 512])
+    foreach (int count; [16, 128, 512])
     {
         auto work = q{
             local tasks = {}
@@ -98,14 +102,15 @@ void persistent()
 
         work = work.replace("N", count.to!string);
         sample("cancel-complete-" ~ count.to!string, count, {
-            auto job = rt.start(work, "churn");
+            auto job = rt.context.start(work, "churn");
             rt.step(0, 1024);
             enforce(rt.step(0, 1024).pending == 0 && job.status == TaskStatus.completed);
             enforce(!rt.stats.timers && !rt.stats.queuedBytes && !rt.stats.pendingOperations);
         });
     }
+
     sample("yielding-emit", 64, {
-        auto job = rt.start(q{
+        auto job = rt.context.start(q{
             local s = require("@std/signal").new()
             local n = 0
             for i=1,8 do s.event:connect(function() task.wait(0); n+=1 end) end
@@ -117,22 +122,26 @@ void persistent()
             rt.step(0, 128);
         enforce(job.status == TaskStatus.completed, job.diagnostic.message);
     });
+
     sample("context-objects", 256, {
         auto objects = rt.vm.objectScope();
         auto ctx = rt.context.child();
         auto published = rt.vm.newTable();
         scope (exit)
             published.release();
+
         foreach (i; 0 .. 256)
         {
             published.set(i + 1, objects.adopt(new Meter));
             ctx.references.keep(published);
         }
+
         enforce(rt.vm.stats.objects == 256);
         objects.close();
         ctx.close();
         enforce(rt.vm.stats.objects == 0);
     });
+
     void memory(int iteration)
     {
         version (linux)
@@ -140,7 +149,7 @@ void persistent()
             import std.file : readText;
             import std.string : lineSplitter, startsWith;
 
-            foreach (line; readText("/proc/self/status").lineSplitter)
+            foreach (string line; readText("/proc/self/status").lineSplitter)
                 if (line.startsWith("VmRSS:") || line.startsWith("VmHWM:"))
                     writefln("process-memory,%d,%s", iteration, line);
         }
@@ -150,10 +159,10 @@ void persistent()
         Runtime[4] live;
         foreach (ref runtime; live)
             runtime = new Runtime;
-        foreach (runtime; live)
+        foreach (Runtime runtime; live)
         {
             auto ctx = runtime.context.child();
-            auto task = runtime.start("task.wait(5)", "worker", ctx);
+            auto task = ctx.start("task.wait(5)", "worker");
             runtime.step(0, 1);
             ctx.close();
             enforce(task.status == TaskStatus.cancelled && !runtime.stats.tasks);

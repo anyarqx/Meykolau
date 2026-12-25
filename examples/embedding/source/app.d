@@ -1,13 +1,15 @@
 import meykolau;
 import std.exception : enforce;
 import std.stdio : write;
+import std.sumtype : SumType;
 import std.conv : to;
 
 @ScriptClass(Ownership.hostOwned)
 class Counter
 {
     private int current;
-    @Expose int scale(int amount)
+    @Expose @Description("Multiplies the value.\nA string becomes its prefix.")
+    int scale(int amount)
     {
         return current * amount;
     }
@@ -60,11 +62,31 @@ private bool add(bool hidden)
     int[] readings;
 }
 
-@Query ReadingBatch calibrated(ReadingBatch batch)
+@Query @Description("Doubles every reading.") ReadingBatch calibrated(ReadingBatch batch)
 {
     foreach (ref value; batch.readings)
         value *= 2;
     return batch;
+}
+
+@ScriptRecord @Description("The line met something.") struct Hit
+{
+    enum kind = "hit";
+    @Description("Distance from the origin.") double distance;
+}
+
+@ScriptRecord struct Miss
+{
+    enum kind = "miss";
+    string reason;
+}
+
+/// Follow a line. The script asks for `kind` before it uses the other fields.
+@Query SumType!(Hit, Miss) probe(double distance)
+{
+    if (distance < 0)
+        return typeof(return)(Miss("Behind the origin"));
+    return typeof(return)(Hit(distance));
 }
 
 void main(string[] args)
@@ -75,6 +97,7 @@ void main(string[] args)
     scope (exit)
         vm.close();
     vm.registerFunction!calibrated();
+    vm.registerFunction!probe();
     vm.registerFunction!add();
     vm.register!Counter();
     vm.register!Reading();
@@ -89,18 +112,14 @@ void main(string[] args)
     vm.exportType!Device();
     vm.registerFunction!asDevice();
     vm.registerFunction!sensor();
-    Declaration factory;
-    factory.name = "createDevice";
-    factory.kind = MemberKind.function_;
+    auto factory = Declaration.function_("createDevice", apiType!Device);
     factory.capability = "device.inspect";
+
     foreach (name; ["Sensor", "Device"])
-    {
-        auto variant = Declaration(factory.name, ApiType.named(name));
-        variant.kind = MemberKind.function_;
-        variant.parameters = [Parameter("kind", ApiType.literal(name), false)];
-        factory.overloads ~= variant;
-    }
-    vm.registerManual(factory, (CallContext call) {
+        factory.overloads ~= Declaration.function_(factory.name,
+                ApiType.named(name), Parameter("kind", ApiType.literal(name)));
+
+    vm.registerFunction(factory, (CallContext call) {
         switch (call.argument(0).read!string())
         {
         case "Device":
@@ -113,30 +132,36 @@ void main(string[] args)
             throw new LuauException(Failure.argument, "Unknown device kind");
         }
     });
+
     auto counter = new Counter;
     vm.setGlobal("calibration", [[1, 2]]);
     vm.setGlobal("counter", counter);
     vm.setGlobal("sameCounter", counter);
+
     if (args.length == 2 && args[1] == "editor-docs")
     {
-        write(vm.editorDocumentation);
+        write(vm.api.editorDocumentation);
         return;
     }
+
     if (args.length == 2 && args[1] == "definitions")
     {
-        write(vm.definitions);
+        write(vm.api.definitions);
         return;
     }
+
     if (args.length == 2 && args[1] == "json")
     {
-        write(vm.dumpApi);
+        write(vm.api.json);
         return;
     }
+
     if (args.length == 2 && args[1] == "markdown")
     {
-        write(vm.reference);
+        write(vm.api.markdown);
         return;
     }
+
     vm.execute(import("consumer.luau"), "consumer.luau");
     auto result = vm.execute!int(q{
         assert(add("a","b") == "ab" and not pcall(add, false))
@@ -174,7 +199,8 @@ void main(string[] args)
         return add(counter.value)
     }, "embedding.luau");
     enforce(result == 42);
-    auto pair = vm.execute!Function("return function(x) return x.value, nil, x end", "pair.luau");
+    Function pair = vm.execute!Function(
+            "return function(x) return x.value, nil, x end", "pair.luau");
     scope (exit)
         pair.release();
     import std.typecons : Nullable;

@@ -601,6 +601,10 @@ final class VM
     private Function memberAccess;
     /// What the bridge asks `MemberAccess` for.
     private int member;
+    /// What `tostring` calls for every type.
+    private Function textAccess;
+    /// See `registerText`.
+    private string delegate(int)[TypeInfo] texts;
     /// Makes the method out of the two callbacks around the function that `resolve` returns.
     private Function methodFactory;
 
@@ -873,7 +877,7 @@ final class VM
         type.members = newTable();
         static foreach (name; ExposedMembers!T)
             addMember!(T, name)(type);
-        type.meta = typeMeta(type.members);
+        type.meta = typeMeta(type.name, type.members);
         types[typeid(T)] = type;
         registry.register!T();
     }
@@ -903,6 +907,17 @@ final class VM
         scope (exit)
             f.release();
         types[typeid(T)].meta.set(name, f);
+    }
+
+    /// Choose what `tostring` and `print` show for a registered class or `@ScriptValue`, and for every
+    /// shape over that class. Without this they show the name of the type. `describe` cannot use the VM.
+    void registerText(T)(string delegate(T) describe)
+            if (kindOf!T == Kind.object || kindOf!T == Kind.copied)
+    {
+        configuring(publicName!T);
+        demand(describe !is null && typeid(T) in types && typeid(T) !in texts,
+                Failure.configuration, "Expected one text for the registered type " ~ publicName!T);
+        texts[typeid(T)] = (int index) => describe(read!T(index));
     }
 
     /// Narrow the declared types of a registered method, for a schema that exists only at run time.
@@ -973,7 +988,7 @@ final class VM
             registry.extendClass(name, schema.members);
         else
         {
-            type.meta = typeMeta(type.members);
+            type.meta = typeMeta(type.name, type.members);
             registry.add(schema);
         }
         shapes[name] = type;
@@ -1504,13 +1519,18 @@ final class VM
         type.members.set(name, method);
     }
 
-    private Table typeMeta(Table members)
+    /// The metatable of a type. `typeof` says its name to a script.
+    private Table typeMeta(string name, Table members)
     {
         if (memberAccess == Function.init)
             memberAccess = makeClosure(new MemberAccess(this));
+        if (textAccess == Function.init)
+            textAccess = makeClosure(new TextAccess(this));
         push(members);
         push(memberAccess);
-        run(OpCode.typeMeta, 2);
+        push(textAccess);
+        auto op = Operation(code: OpCode.typeMeta, name: name.toStringz);
+        run(op, 3);
         return take!Table();
     }
 
@@ -1910,19 +1930,39 @@ final class VM
         if (!known)
             known = cast(void*) existing(value) in identities;
         immutable id = known ? *known : publishNew(value);
+        auto entry = find(id);
+        if (entry.type.scriptOwned)
+            return pushOwned(id, entry);
+
         scope (failure)
         {
             if (!known)
                 forget(id);
         }
-
-        auto entry = find(id);
         push(entry.type.meta);
-        auto op = Operation(code: entry.type.scriptOwned ? OpCode.scriptObject
-                : OpCode.hostObject, id: id);
+        auto op = Operation(code: OpCode.hostObject, id: id);
         run(op, 1);
-        if (entry.type.scriptOwned)
-            entry.wrapper = op.size;
+    }
+
+    /// Luau can collect the last wrapper of the object at any step here. The retention keeps the object
+    /// until the new wrapper exists, and lets it end if that fails.
+    private void pushOwned(long id, Registration* entry)
+    {
+        ++entry.leases;
+        scope (exit)
+            endLease(id, entry);
+
+        push(entry.type.meta);
+        auto op = Operation(code: OpCode.scriptObject, id: id);
+        run(op, 1);
+        entry.wrapper = op.size;
+    }
+
+    /// Give back one retention. An object without another one or a wrapper ends.
+    private void endLease(long id, Registration* entry)
+    {
+        if (--entry.leases == 0 && !entry.wrapper)
+            forget(id);
     }
 
     /// The object that stands for `value` in this VM: itself, or the live one with its nominal key.
@@ -1980,16 +2020,31 @@ final class VM
 
     // What messages call things.
 
-    /// The name of the class behind a userdata. No metamethod runs.
-    private string typeName(int index)
+    /// The type behind a userdata, or null for a revoked object. No metamethod runs.
+    private TypeBinding typeAt(int index)
     {
         if (auto entry = find(mx_object(state, index)))
-            return entry.type.name;
+            return entry.type;
         if (immutable slot = mx_copytype(state, index))
             foreach (TypeBinding type; types)
                 if (type.meta.control.slot == slot)
-                    return type.name;
-        return "userdata";
+                    return type;
+        return null;
+    }
+
+    private string typeName(int index)
+    {
+        TypeBinding type = typeAt(index);
+        return type ? type.name : "userdata";
+    }
+
+    /// What `registerText` chose for a userdata, or the name of its type.
+    private string textOf(int index)
+    {
+        for (TypeBinding type = typeAt(index); type; type = type.base)
+            if (auto text = type.representation in texts)
+                return (*text)(index);
+        return typeName(index);
     }
 
     /// A member name that a script wrote, for an error message.
@@ -3316,8 +3371,7 @@ final class ObjectLease
         owner.threadCheck();
         // An invalidated object has no entry. Identities are never reused.
         if (Registration* entry = id in owner.objects)
-            if (--entry.leases == 0 && !entry.wrapper)
-                owner.forget(id);
+            owner.endLease(id, entry);
         id = 0;
     }
 }
@@ -3954,10 +4008,27 @@ private final class PrintCallback : Callback
             if (auto message = mx_errortext(owner.state,
                     index))
                 return clip(diagnosticText(fromStringz(message)), limit);
-            return owner.typeName(index);
+            try
+                return clip(diagnosticText(owner.textOf(index)), limit);
+            catch (Exception)
+                return owner.typeName(index);
         default:
             return "unknown";
         }
+    }
+}
+
+/// `tostring` of a userdata.
+private final class TextAccess : Callback
+{
+    this(VM vm)
+    {
+        owner = vm;
+    }
+
+    override int invoke()
+    {
+        return owner.publish(owner.textOf(1));
     }
 }
 
@@ -5167,6 +5238,119 @@ unittest
     enforce(complete, "Object allocation fault sweep did not reach clean execution");
 }
 
+/// A host keeps its objects and hands them out again while Luau collects the wrappers of the last time.
+private Function rounds(VM vm, Sample[] kept)
+{
+    vm.register!Sample();
+    vm.registerFunction("kept", () => kept);
+    return vm.execute!Function(q{
+        return function(count)
+            for round = 1, count do
+                for _ = 1, round * 7 do
+                    local _waste = table.create(32)
+                end
+                for _, item in kept() do
+                    assert(item:size() == 7)
+                end
+            end
+        end
+    }, "rounds");
+}
+
+unittest
+{
+    import std.exception : enforce;
+
+    VMOptions options;
+    options.limits.deadline = 10_000.msecs;
+    auto vm = new VM(options);
+    scope (exit)
+        vm.close();
+    auto kept = new Sample[400];
+    foreach (ref item; kept)
+        item = new Sample;
+
+    auto run = rounds(vm, kept);
+    run.call(80);
+    run.release();
+    vm.collect();
+    enforce(vm.stats.objects == 0);
+}
+
+/// If the new wrapper fails, an object that lost its old one meanwhile ends with it.
+unittest
+{
+    import std.exception : enforce;
+
+    auto kept = new Sample[24];
+    foreach (ref item; kept)
+        item = new Sample;
+
+    bool complete;
+    foreach (ordinal; 1 .. 4096)
+    {
+        auto vm = new VM;
+        scope (exit)
+            vm.close();
+        auto run = rounds(vm, kept);
+        auto lease = vm.execute!Sample("return kept()[1]", "leased");
+        auto retention = vm.lease(lease);
+        auto target = mx_attempts(vm.state) + ordinal;
+        mx_fail(vm.state, target);
+        try
+            run.call(4);
+        catch (LuauException failure)
+            enforce(failure.diagnostic.kind == Failure.limit, failure.msg);
+
+        complete = mx_attempts(vm.state) < target;
+        mx_fail(vm.state, 0);
+        run.release();
+        vm.collect();
+        enforce(vm.stats.objects == 1, "Only the retained object stays");
+        retention.release();
+        enforce(vm.stats.objects == 0);
+        if (complete)
+            break;
+    }
+    enforce(complete, "The sweep did not reach a clean run");
+}
+
+@ScriptValue private struct Tint
+{
+    @Expose double depth;
+}
+
+/// `tostring` and `print` agree, and neither of them shows an address.
+unittest
+{
+    import std.conv : to;
+    import std.exception : enforce;
+
+    string[] printed;
+    VMOptions options;
+    options.logSink = (line) { printed ~= line; };
+    auto vm = new VM(options);
+    scope (exit)
+        vm.close();
+    vm.register!Sample();
+    vm.register!Tint();
+    vm.registerFunction!createSample("sample");
+    vm.registerFunction("tint", (double depth) => Tint(depth));
+    vm.registerText!Tint((tint) {
+        if (tint.depth < 0)
+            throw new Exception("secret");
+        return "Tint(" ~ tint.depth.to!string ~ ")";
+    });
+    vm.execute(q{
+        assert(tostring(tint(0.5)) == "Tint(0.5)" and `{sample()}` == "Sample")
+        assert(typeof(tint(1)) == "Tint")
+        local ok, reason = pcall(tostring, tint(-1))
+        assert(not ok and not string.find(reason.message, "secret", 1, true))
+        print(tint(0.25), sample(), tint(-1))
+    }, "text");
+    enforce(printed == ["Tint(0.25)\tSample\tTint"], printed.to!string);
+}
+
 private int positions(Nullable!int first, int required, Nullable!int last, int amount = 4)
 {
     return first.get(0) + required + last.get(0) + amount;
@@ -5999,6 +6183,7 @@ unittest
 
 unittest
 {
+    import std.conv : to;
     import std.exception : collectException, enforce;
 
     VMOptions options;
@@ -6007,6 +6192,7 @@ unittest
     scope (exit)
         vm.close();
     vm.register!Reading();
+    vm.registerText!Reading((reading) => "reading " ~ reading.key.to!string);
     vm.registerShape!Reading("Reading", "", null);
     auto level = Declaration.property("level", apiType!double, true);
     vm.registerShape!Reading("AnalogReading", "Reading", [
@@ -6025,6 +6211,10 @@ unittest
     vm.registerFunction("copyReading", () => current);
     vm.execute("reading.level = 7; assert(({[reading]=true})[copyReading()] and reading.level == 7 and not pcall(function() return reading.calibrate end))",
             "reading");
+    vm.execute("assert(typeof(reading) == 'AnalogReading' and type(reading) == 'userdata')",
+            "named");
+    vm.execute("assert(tostring(reading) == 'reading 1' and `{reading}` == 'reading 1')",
+            "described");
     vm.execute("local ok,e=pcall(samples.invalid); assert(not ok and string.find(tostring(e),'Invalid nominal result',1,true))",
             "result");
     vm.execute("local ok,e=pcall(function() reading.level='high' end); assert(not ok and e.message=='Property level: expected number', e.message)",

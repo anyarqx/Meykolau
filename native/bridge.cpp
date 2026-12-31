@@ -472,20 +472,25 @@ static int callMember(lua_State* L) {
     return lua_callyieldable(L, lua_gettop(L) - 2, LUA_MULTRET);
 }
 
-/// The metatable of a type, from its members and the function of the host that accesses them.
-static int typeMeta(lua_State* L) {
+/// The metatable of a type, from its members, the function of the host that accesses them and the one that
+/// describes a value.
+static int typeMeta(lua_State* L, const char* name) {
     const auto metamethod = [&](const char* name, lua_CFunction function, lua_Continuation next) {
         lua_pushvalue(L, 2);
         lua_getupvalue(L, 3, 1);
         lua_pushcclosurek(L, function, nullptr, 2, next);
-        lua_rawsetfield(L, 4, name);
+        lua_rawsetfield(L, 5, name);
     };
-    lua_createtable(L, 0, 4);
+    lua_createtable(L, 0, 6);
     metamethod("__index", readMember, nullptr);
     metamethod("__newindex", writeMember, nullptr);
     metamethod("__namecall", callMember, resumed);
     lua_pushliteral(L, "protected");
     lua_rawsetfield(L, -2, "__metatable");
+    lua_pushstring(L, name);
+    lua_rawsetfield(L, -2, "__type");
+    lua_pushvalue(L, 4);
+    lua_rawsetfield(L, -2, "__tostring");
     return 1;
 }
 
@@ -625,7 +630,7 @@ static int dispatch(lua_State* L) {
         return 0;
     case OpCode::freeze: lua_setreadonly(L, 2, true); return 0;
     case OpCode::field: lua_rawgetfield(L, 2, op->name); return 1;
-    case OpCode::typeMeta: return typeMeta(L);
+    case OpCode::typeMeta: return typeMeta(L, op->name);
     case OpCode::clone: lua_clonetable(L, 2); return 1;
     case OpCode::managedThread:
         lua_rawgetfield(L, 2, "running");

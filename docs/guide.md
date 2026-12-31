@@ -59,6 +59,8 @@ Declarations, documentation and dispatch come from the same D declaration. Add `
 
 **Classes.** A host-owned object needs an owner: `vm.objectScope().adopt(object)` or `context.objects.adopt(object)`. Closing the owner, or `vm.invalidate(object)`, revokes every wrapper that scripts still hold. A script-owned object lives as long as its wrapper, or as an explicit `vm.lease(object)`. A lone getter and a field marked `@ReadOnly` are read-only. A native object and a Luau closure that retain each other need explicit cleanup.
 
+For an object, a copied value or a shape, `typeof(value)` is the name of its type, and the editor narrows the type with it. `type(value)` is always `"userdata"`. `tostring` and `print` also show that name, until `vm.registerText!Money((money) => money.amount.to!string ~ " coins")` chooses a better text. A text of a class serves its shapes too.
+
 **Records.** A `@ScriptRecord` input requires every field that is not `Nullable` and refuses unknown keys. Nested arrays and maps share the conversion budget. Output tables are frozen, but a buffer or an object inside them is not. Input arrays must be dense. For sparse output, use an array of nullable entries and include its logical size.
 
 ```d
@@ -477,7 +479,7 @@ The closest registered class of an exception decides, and each class has one con
 
 - `Limits.vmBytes` is what a VM may use, garbage included. The collector works harder as the room shrinks, so a script whose live data comes close to the limit gets slower before it fails. Leave some room.
 - `vm.reserveNative(bytes)` counts memory of the host against `Limits.nativeBytes`.
-- `print` shows texts, numbers, vectors and the message of a `HostError`, `null` for `json.null`, and the type or the class of everything else. It runs no code of the script, such as `__tostring`.
+- `print` shows texts, numbers, vectors and the message of a `HostError`, `null` for `json.null`, and what `registerText` chose for everything else, or its type. It runs no code of the script, such as `__tostring`.
 - Printed output never fails a script. The excess is discarded and counted in `VMStats.logDropped`.
 - A failure arrives as `LuauException` with a bounded `Diagnostic`: kind, message, source, line and trace. The source and the line are those of the innermost script, and the trace leaves out the Luau libraries of the runtime. `RuntimeOptions.errorSink` receives the failure of each task once, and `Task.diagnostic` keeps it.
 - `context.report(LuauException.at("@project/shop.luau", 12, Failure.argument, message))` hands a failure that the host found to the same sink, with the line that the host chooses. It suits a mistake that shows long after the script made it.

@@ -18,6 +18,16 @@ local sum: Reading = reading(1) + reading(2)
 assert(sum.amount == 3)
 assert(calibration[1][2] == 2)
 
+local function describe(value: unknown): string
+	if typeof(value) == "Device" then
+		return `device {value.serial}`
+	elseif typeof(value) == "Reading" then
+		return `reading of {value.amount}`
+	end
+	return typeof(value)
+end
+assert(describe(device) == "device 3" and describe(sum) == "reading of 3" and describe(3) == "number")
+
 local batch = calibrated({ unit = "V", readings = { 2, 3 } })
 local accepted, failure = pcall(Device.new, 0 / 0)
 assert(not accepted and typeof(failure) == "HostError" and failure.code == "argument")
